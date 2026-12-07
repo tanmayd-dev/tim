@@ -22,7 +22,7 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "vsplit", "split", "resize", "vertical", "wincmd", "tabnext", "tabnew",
     "terminal", "term", "t", "cd", "lcd", "pwd", "read", "r",
     "set", "unset", "nohlsearch", "noh", "colorscheme", "FZF",
-    "ConformInfo", "lsp", "undotree", "undotr", "fold", "foldclose",
+    "ConformInfo", "lsp", "Rename", "undotree", "undotr", "fold", "foldclose",
     "command", "checkhealth", "NotesIndex", "NotesToday",
     "so", "restart", "compiler", "packadd", "TSUpdate",
 ];
@@ -30,6 +30,14 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
 pub fn execute_ex(ed: &mut Editor, raw_cmd: &str) {
     let cmd = raw_cmd.trim().trim_start_matches(':').trim();
     if cmd.is_empty() {
+        return;
+    }
+
+    // Line number jump `:42`
+    if let Ok(line_num) = cmd.parse::<usize>() {
+        let target = line_num.saturating_sub(1);
+        ed.push_jump();
+        ed.set_cursor(crate::buffer::Cursor { row: target, col: 0 });
         return;
     }
 
@@ -283,7 +291,14 @@ pub fn execute_ex(ed: &mut Editor, raw_cmd: &str) {
             }
         }
         "undotree" | "undotr" => {
-            ed.show_undotree = !ed.show_undotree;
+            ed.toggle_undotree();
+        }
+        "Rename" | "rename" => {
+            if let Some(new_name) = arg {
+                ed.submit_lsp_rename(new_name);
+            } else {
+                ed.start_lsp_rename();
+            }
         }
         "fold" => ed.fold_current(),
         "foldclose" => ed.fold_close_current(),
@@ -659,5 +674,350 @@ mod tests {
         assert_eq!(ed.current_buffer().lines, vec![""]);
         ed.handle_key(crate::term::Key::Char('u'));
         assert_eq!(ed.current_buffer().lines, vec!["hi"]);
+    }
+
+    #[test]
+    fn test_interactive_undotree_branches_and_modified_flag() {
+        let mut ed = Editor::new(80, 24, vec![]);
+        assert!(!ed.current_buffer().modified);
+
+        // Edit 1: "one"
+        ed.handle_key(crate::term::Key::Char('i'));
+        for c in "one".chars() {
+            ed.handle_key(crate::term::Key::Char(c));
+        }
+        ed.handle_key(crate::term::Key::Esc);
+        assert!(ed.current_buffer().modified);
+
+        // Undo back to saved_node_id (0) -> modified should be false
+        ed.handle_key(crate::term::Key::Char('u'));
+        assert_eq!(ed.current_buffer().lines, vec![""]);
+        assert!(!ed.current_buffer().modified);
+
+        // Create a second branch: "two"
+        ed.handle_key(crate::term::Key::Char('i'));
+        for c in "two".chars() {
+            ed.handle_key(crate::term::Key::Char(c));
+        }
+        ed.handle_key(crate::term::Key::Esc);
+        assert_eq!(ed.current_buffer().lines, vec!["two"]);
+
+        // Open interactive UndoTree via <leader>u
+        ed.handle_key(crate::term::Key::Char(' '));
+        ed.handle_key(crate::term::Key::Char('u'));
+        assert_eq!(ed.mode, Mode::UndoTree);
+        assert!(ed.show_undotree);
+
+        // Navigate down through tree entries and verify live checkout restores "one" branch
+        let entries = ed.current_buffer().undo.tree_entries(ed.current_buffer().saved_node_id);
+        assert!(entries.len() >= 3);
+        let one_idx = entries
+            .iter()
+            .position(|e| ed.current_buffer().undo.nodes[e.id].lines == vec!["one"])
+            .expect("branch 'one' must exist in undotree");
+        while ed.undotree_selected < one_idx {
+            ed.handle_key(crate::term::Key::Char('j'));
+        }
+        while ed.undotree_selected > one_idx {
+            ed.handle_key(crate::term::Key::Char('k'));
+        }
+        assert_eq!(ed.current_buffer().lines, vec!["one"]);
+
+        // Press Enter to confirm and close UndoTree
+        ed.handle_key(crate::term::Key::Enter);
+        assert_eq!(ed.mode, Mode::Normal);
+        assert!(!ed.show_undotree);
+        assert_eq!(ed.current_buffer().lines, vec!["one"]);
+    }
+
+    #[test]
+    fn test_diagnostics_navigation_and_popup() {
+        let mut ed = Editor::new(80, 24, vec![]);
+        let path = std::env::temp_dir().join("tim_diag_test.rs");
+        ed.current_buffer_mut().path = Some(path.clone());
+        ed.current_buffer_mut().lines = vec![
+            "fn a() {}".into(),
+            "let x = unknown1;".into(),
+            "let y = 1;".into(),
+            "let z = unknown2;".into(),
+        ];
+        let uri = crate::lsp::path_to_uri(&path);
+        ed.lsp.diagnostics.insert(
+            uri,
+            vec![
+                crate::lsp::Diagnostic {
+                    line: 1,
+                    col: 8,
+                    end_col: 16,
+                    severity: 2,
+                    message: "unused warning".into(),
+                    source: "rustc".into(),
+                },
+                crate::lsp::Diagnostic {
+                    line: 3,
+                    col: 8,
+                    end_col: 16,
+                    severity: 1,
+                    message: "cannot find value unknown2".into(),
+                    source: "rust-analyzer".into(),
+                },
+            ],
+        );
+
+        // ]d jumps to first diagnostic (line 1)
+        ed.handle_key(crate::term::Key::Char(']'));
+        ed.handle_key(crate::term::Key::Char('d'));
+        assert_eq!(ed.active_cursor().row, 1);
+        assert_eq!(ed.active_cursor().col, 8);
+
+        // ]d again jumps to line 3
+        ed.handle_key(crate::term::Key::Char(']'));
+        ed.handle_key(crate::term::Key::Char('d'));
+        assert_eq!(ed.active_cursor().row, 3);
+
+        // gl opens diagnostic popup for current line
+        ed.handle_key(crate::term::Key::Char('g'));
+        ed.handle_key(crate::term::Key::Char('l'));
+        assert!(ed.popup_info.is_some());
+        let (title, lines) = ed.popup_info.as_ref().unwrap();
+        assert!(title.contains("line 4"));
+        assert!(lines.iter().any(|l| l.contains("cannot find value unknown2")));
+
+        // Close popup and [e jumps to error
+        ed.handle_key(crate::term::Key::Esc);
+        assert!(ed.popup_info.is_none());
+        ed.set_cursor(crate::buffer::Cursor { row: 0, col: 0 });
+        ed.handle_key(crate::term::Key::Char(']'));
+        ed.handle_key(crate::term::Key::Char('e'));
+        assert_eq!(ed.active_cursor().row, 3);
+    }
+
+    #[test]
+    fn test_lsp_rename_workspace_edits() {
+        let mut ed = Editor::new(80, 24, vec![]);
+        let p = std::env::temp_dir().join("tim_rename_test.rs");
+        ed.current_buffer_mut().path = Some(p.clone());
+        ed.current_buffer_mut().lines = vec![
+            "let foo = 1;".into(),
+            "let bar = foo + foo;".into(),
+        ];
+
+        let edits = vec![(
+            p.clone(),
+            vec![
+                crate::lsp::TextEditItem {
+                    start_line: 0,
+                    start_col: 4,
+                    end_line: 0,
+                    end_col: 7,
+                    new_text: "baz".into(),
+                },
+                crate::lsp::TextEditItem {
+                    start_line: 1,
+                    start_col: 10,
+                    end_line: 1,
+                    end_col: 13,
+                    new_text: "baz".into(),
+                },
+                crate::lsp::TextEditItem {
+                    start_line: 1,
+                    start_col: 16,
+                    end_line: 1,
+                    end_col: 19,
+                    new_text: "baz".into(),
+                },
+            ],
+        )];
+        let (files, count) = ed.apply_workspace_edits(edits);
+        assert_eq!(files, 1);
+        assert_eq!(count, 3);
+        assert_eq!(
+            ed.current_buffer().lines,
+            vec!["let baz = 1;", "let bar = baz + baz;"]
+        );
+
+        // Undo reverts the rename cleanly
+        ed.handle_key(crate::term::Key::Char('u'));
+        assert_eq!(
+            ed.current_buffer().lines,
+            vec!["let foo = 1;", "let bar = foo + foo;"]
+        );
+    }
+
+    #[test]
+    fn test_snippet_expansion_and_tabstops() {
+        let mut ed = Editor::new(80, 24, vec![]);
+        ed.current_buffer_mut().filetype = "rust".to_string();
+
+        // Type "fn" and press Tab -> expands snippet and focuses ${1:name}
+        ed.handle_key(crate::term::Key::Char('i'));
+        ed.handle_key(crate::term::Key::Char('f'));
+        ed.handle_key(crate::term::Key::Char('n'));
+        ed.handle_key(crate::term::Key::Tab);
+        assert!(ed.current_buffer().lines[0].starts_with("fn name(args) {"));
+        assert!(ed.active_snippet.is_some());
+
+        // Typing replaces placeholder "name" with "hello"
+        for c in "hello".chars() {
+            ed.handle_key(crate::term::Key::Char(c));
+        }
+        assert!(ed.current_buffer().lines[0].starts_with("fn hello(args) {"));
+
+        // Tab jumps to next tabstop ${2:args}, typing replaces it with "x: i32"
+        ed.handle_key(crate::term::Key::Tab);
+        for c in "x: i32".chars() {
+            ed.handle_key(crate::term::Key::Char(c));
+        }
+        assert_eq!(ed.current_buffer().lines[0], "fn hello(x: i32) {");
+
+        // Tab jumps to $0 inside body
+        ed.handle_key(crate::term::Key::Tab);
+        assert_eq!(ed.active_cursor().row, 1);
+    }
+
+    #[test]
+    fn test_netrw_explorer_sandbox_actions() {
+        let sandbox = std::env::temp_dir().join(format!("tim_netrw_sandbox_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        std::fs::create_dir_all(&sandbox).unwrap();
+
+        let mut ed = Editor::new(80, 24, vec![]);
+        ed.cwd = sandbox.clone();
+        execute_ex(&mut ed, &format!("Ex {}", sandbox.display()));
+        assert_eq!(ed.mode, Mode::Explorer);
+
+        // Create file 'alpha.txt' via 'a'
+        ed.handle_key(crate::term::Key::Char('a'));
+        for c in "alpha.txt".chars() {
+            ed.handle_key(crate::term::Key::Char(c));
+        }
+        ed.handle_key(crate::term::Key::Enter);
+        assert!(sandbox.join("alpha.txt").is_file());
+
+        // Create directory 'sub' via 'd'
+        ed.handle_key(crate::term::Key::Char('d'));
+        for c in "sub".chars() {
+            ed.handle_key(crate::term::Key::Char(c));
+        }
+        ed.handle_key(crate::term::Key::Enter);
+        assert!(sandbox.join("sub").is_dir());
+
+        // Copy 'alpha.txt' -> 'beta.txt' via 'c'
+        let alpha_idx = ed
+            .explorer
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha.txt")
+            .unwrap();
+        ed.explorer.as_mut().unwrap().selected = alpha_idx;
+        ed.handle_key(crate::term::Key::Char('c'));
+        ed.explorer.as_mut().unwrap().prompt.as_mut().unwrap().input = "beta.txt".into();
+        ed.handle_key(crate::term::Key::Enter);
+        assert!(sandbox.join("beta.txt").is_file());
+
+        // Rename 'beta.txt' -> 'gamma.txt' via 'r'
+        ed.handle_key(crate::term::Key::Char('r'));
+        ed.explorer.as_mut().unwrap().prompt.as_mut().unwrap().input = "gamma.txt".into();
+        ed.handle_key(crate::term::Key::Enter);
+        assert!(!sandbox.join("beta.txt").exists());
+        assert!(sandbox.join("gamma.txt").is_file());
+
+        // Delete 'gamma.txt' via 'D' + 'y'
+        ed.handle_key(crate::term::Key::Char('D'));
+        ed.handle_key(crate::term::Key::Char('y'));
+        assert!(!sandbox.join("gamma.txt").exists());
+
+        // Open 'alpha.txt' in vertical split via 'v'
+        let alpha_idx = ed
+            .explorer
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .position(|e| e.name == "alpha.txt")
+            .unwrap();
+        ed.explorer.as_mut().unwrap().selected = alpha_idx;
+        ed.handle_key(crate::term::Key::Char('v'));
+        assert_eq!(ed.mode, Mode::Normal);
+        assert_eq!(ed.windows.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn test_dot_repeat_and_backward_search() {
+        let mut ed = Editor::new(80, 24, vec![]);
+        ed.current_buffer_mut().lines = vec![
+            "alpha beta alpha".into(),
+            "one".into(),
+            "two".into(),
+            "three".into(),
+        ];
+        // Backward search with '#' from second "alpha"
+        ed.set_cursor(crate::buffer::Cursor { row: 0, col: 11 });
+        ed.handle_key(crate::term::Key::Char('#'));
+        assert_eq!(ed.active_cursor().col, 0);
+
+        // Dot repeat on 'dd'
+        ed.set_cursor(crate::buffer::Cursor { row: 1, col: 0 });
+        ed.handle_key(crate::term::Key::Char('d'));
+        ed.handle_key(crate::term::Key::Char('d'));
+        assert_eq!(ed.current_buffer().lines.len(), 3);
+        ed.handle_key(crate::term::Key::Char('.'));
+        assert_eq!(ed.current_buffer().lines.len(), 2);
+    }
+
+    #[test]
+    fn test_live_clangd_lsp_diagnostics_and_rename() {
+        if crate::lsp::resolve_binary("clangd").is_none() {
+            return;
+        }
+        let sandbox = std::env::temp_dir().join(format!("tim_lsp_sandbox_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox);
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let c_file = sandbox.join("main.c");
+        std::fs::write(
+            &c_file,
+            "int add_nums(int a, int b) {\n  return a + b;\n}\nint main(void) {\n  int bad = missing_var;\n  return add_nums(1, 2);\n}\n",
+        )
+        .unwrap();
+
+        let mut ed = Editor::new(80, 24, vec![c_file.clone()]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let uri = crate::lsp::path_to_uri(&c_file);
+        while std::time::Instant::now() < deadline {
+            ed.tick();
+            if ed.lsp.diagnostics.get(&uri).map(|d| !d.is_empty()).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let diags = ed.lsp.diagnostics.get(&uri).cloned().unwrap_or_default();
+        assert!(!diags.is_empty(), "clangd should report diagnostic for missing_var");
+
+        // Jump to diagnostic with ]d
+        ed.set_cursor(crate::buffer::Cursor { row: 0, col: 0 });
+        ed.handle_key(crate::term::Key::Char(']'));
+        ed.handle_key(crate::term::Key::Char('d'));
+        assert_eq!(ed.active_cursor().row, 4);
+
+        // Rename 'add_nums' -> 'sum_nums' via LSP
+        ed.set_cursor(crate::buffer::Cursor { row: 0, col: 4 });
+        ed.submit_lsp_rename("sum_nums");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline2 {
+            ed.tick();
+            if ed.current_buffer().lines[0].contains("sum_nums") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ed.current_buffer().lines[0].contains("sum_nums"));
+        assert!(ed.current_buffer().lines[5].contains("sum_nums"));
+
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

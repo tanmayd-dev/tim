@@ -20,6 +20,7 @@ pub enum PickerKind {
     DiagnosticsWs,
     LspSymbols,
     LspLocations,
+    CodeActions,
     Colorschemes,
     NotesFiles,
     NotesGrep,

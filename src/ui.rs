@@ -101,6 +101,17 @@ pub fn render(ed: &mut Editor) {
             ed.screen.cursor_x = (1 + ed.search_input.chars().count() as u16).min(w - 1);
             ed.screen.cursor_y = h - 1;
         }
+        Mode::RenamePrompt => {
+            ed.screen.cursor_visible = true;
+            ed.screen.cursor_bar = true;
+            let prefix_len = format!("Rename '{}' to: ", ed.rename_old).chars().count();
+            let input_len = ed.rename_input.chars().count();
+            ed.screen.cursor_x = ((prefix_len + input_len) as u16).min(w - 1);
+            ed.screen.cursor_y = h - 1;
+        }
+        Mode::UndoTree => {
+            ed.screen.cursor_visible = false;
+        }
         Mode::Picker => {
             ed.screen.cursor_visible = false;
         }
@@ -216,26 +227,27 @@ fn render_window(
     let scroll_col = win.scroll_col;
 
     // Diagnostics & diff signs for this buffer
-    let diags: HashMap<usize, &Diagnostic> = if ed.options.diagnostics_enabled {
-        let mut m = HashMap::new();
+    let all_diags: Vec<Diagnostic> = if ed.options.diagnostics_enabled {
         if let Some(p) = &ed.buffers[buf_idx].path {
             let uri = path_to_uri(p);
-            if let Some(list) = ed.lsp.diagnostics.get(&uri) {
-                for d in list {
-                    m.entry(d.line)
-                        .and_modify(|cur: &mut &Diagnostic| {
-                            if d.severity < cur.severity {
-                                *cur = d;
-                            }
-                        })
-                        .or_insert(d);
-                }
-            }
+            ed.lsp.diagnostics.get(&uri).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
         }
-        m
     } else {
-        HashMap::new()
+        Vec::new()
     };
+    let mut diags: HashMap<usize, &Diagnostic> = HashMap::new();
+    for d in &all_diags {
+        diags
+            .entry(d.line)
+            .and_modify(|cur: &mut &Diagnostic| {
+                if d.severity < cur.severity {
+                    *cur = d;
+                }
+            })
+            .or_insert(d);
+    }
 
     let diff_signs = ed.diff_cache.get(&buf_id);
     let ft = ed.buffers[buf_idx].filetype.clone();
@@ -352,6 +364,31 @@ fn render_window(
                 }
             }
 
+            // Diagnostic range highlight
+            for d in &all_diags {
+                if d.line == line_idx && char_idx >= d.col && char_idx < d.end_col {
+                    let dst = match d.severity {
+                        1 => theme.diag_error,
+                        2 => theme.diag_warn,
+                        3 => theme.diag_info,
+                        _ => theme.diag_hint,
+                    };
+                    st.fg = dst.fg;
+                    break;
+                }
+            }
+
+            // Active snippet placeholder highlight
+            if is_active {
+                if let Some(snip) = &ed.active_snippet {
+                    if let Some((sr, sc, ec)) = snip.current_range() {
+                        if line_idx == sr && char_idx >= sc && char_idx < ec {
+                            st = theme.visual;
+                        }
+                    }
+                }
+            }
+
             // Visual selection
             if let Some((a, b, vmode)) = vis_bounds {
                 if is_selected(line_idx, char_idx, a, b, vmode) {
@@ -401,6 +438,8 @@ fn render_window(
             Mode::Explorer => " EXPLORER ",
             Mode::Picker => " PICKER ",
             Mode::Terminal => " TERM ",
+            Mode::UndoTree => " UNDOTREE ",
+            Mode::RenamePrompt => " RENAME ",
         }
     } else {
         " "
@@ -434,19 +473,34 @@ fn render_window(
 }
 
 fn render_pmenu(ed: &mut Editor, cx: u16, cy: u16, max_h: u16, theme: &Theme) {
-    let count = ed.comp_items.len().min(ed.options.pumheight);
+    let total = ed.comp_items.len();
+    let count = total.min(ed.options.pumheight);
     if count == 0 {
         return;
     }
-    let menu_w = ed
-        .comp_items
+    let start_idx = if total <= count {
+        0
+    } else {
+        ed.comp_selected
+            .saturating_sub(count / 2)
+            .min(total - count)
+    };
+    let visible = &ed.comp_items[start_idx..start_idx + count];
+    let max_label = visible
         .iter()
-        .take(count)
-        .map(|i| i.label.chars().count())
+        .map(|i| i.label.chars().count() + if i.is_snippet { 4 } else { 0 })
         .max()
         .unwrap_or(10)
-        .clamp(14, 40) as u16
-        + 2;
+        .clamp(12, 34);
+    let max_detail = visible
+        .iter()
+        .filter_map(|i| i.detail.as_ref().map(|d| d.chars().count()))
+        .max()
+        .unwrap_or(0)
+        .min(24);
+    let menu_w = (max_label + if max_detail > 0 { max_detail + 2 } else { 0 } + 2)
+        .min(ed.screen.width as usize) as u16;
+
     let start_y = if cy + 1 + count as u16 <= max_h {
         cy + 1
     } else {
@@ -454,14 +508,31 @@ fn render_pmenu(ed: &mut Editor, cx: u16, cy: u16, max_h: u16, theme: &Theme) {
     };
     let start_x = cx.min(ed.screen.width.saturating_sub(menu_w));
 
-    for i in 0..count {
-        let st = if i == ed.comp_selected {
+    for (row_i, item) in visible.iter().enumerate() {
+        let abs_i = start_idx + row_i;
+        let st = if abs_i == ed.comp_selected {
             theme.pmenu_sel
         } else {
             theme.pmenu
         };
-        ed.screen.fill_rect(start_x, start_y + i as u16, menu_w, 1, ' ', st);
-        ed.screen.put_str(start_x + 1, start_y + i as u16, &ed.comp_items[i].label, st, menu_w - 2);
+        ed.screen.fill_rect(start_x, start_y + row_i as u16, menu_w, 1, ' ', st);
+        let label = if item.is_snippet {
+            format!("{} [S]", item.label)
+        } else {
+            item.label.clone()
+        };
+        let text = if let Some(det) = &item.detail {
+            format!("{:<w$}  {}", label, det, w = max_label)
+        } else {
+            label
+        };
+        ed.screen.put_str(
+            start_x + 1,
+            start_y + row_i as u16,
+            &text,
+            st,
+            menu_w.saturating_sub(2),
+        );
     }
 }
 
@@ -503,39 +574,59 @@ fn render_undotree(ed: &mut Editor, x: u16, y: u16, w: u16, h: u16, theme: &Them
     for row in y..y + h {
         ed.screen.set(x.saturating_sub(1), row, '│', theme.float_border);
     }
-    ed.screen.put_str(x + 1, y, "Undotree", theme.float_border, w - 2);
-    let undo_current = ed.current_buffer().undo.current;
-    let items: Vec<(usize, usize)> = ed
-        .current_buffer()
-        .undo
-        .nodes
-        .iter()
-        .rev()
-        .take((h - 2) as usize)
-        .map(|n| (n.id, n.seq))
-        .collect();
-    for (i, (nid, seq)) in items.into_iter().enumerate() {
-        let marker = if nid == undo_current { "*" } else { " " };
-        let label = format!("{} #{} (seq {})", marker, nid, seq);
-        let st = if nid == undo_current {
+    let focused = ed.mode == Mode::UndoTree;
+    let title = if focused {
+        "Undotree [j/k:nav Enter:use q:close]"
+    } else {
+        "Undotree [<leader>u to focus]"
+    };
+    ed.screen.put_str(x + 1, y, title, theme.float_border, w.saturating_sub(2));
+
+    let saved_id = ed.current_buffer().saved_node_id;
+    let entries = ed.current_buffer().undo.tree_entries(saved_id);
+    let list_h = h.saturating_sub(1) as usize;
+    let start = ed.undotree_selected.saturating_sub(list_h / 2);
+
+    for (row_i, ent) in entries.iter().skip(start).take(list_h).enumerate() {
+        let abs_i = start + row_i;
+        let cur_mark = if ent.is_current { "*" } else { " " };
+        let save_mark = if ent.is_saved { "S" } else { " " };
+        let label = format!(
+            "{}{}{}{} #{} {} ({})",
+            cur_mark, save_mark, ent.graph, "●", ent.seq, ent.delta, ent.age
+        );
+        let st = if focused && abs_i == ed.undotree_selected {
             theme.pmenu_sel
+        } else if ent.is_current {
+            theme.keyword
         } else {
             theme.float_bg
         };
-        ed.screen.put_str(x + 1, y + 1 + i as u16, &label, st, w - 2);
+        if focused && abs_i == ed.undotree_selected {
+            ed.screen.fill_rect(x, y + 1 + row_i as u16, w, 1, ' ', st);
+        }
+        ed.screen.put_str(x + 1, y + 1 + row_i as u16, &label, st, w.saturating_sub(2));
     }
 }
 
 fn render_explorer(screen: &mut crate::term::Screen, ex: &ExplorerState, area: Rect, theme: &Theme) {
     screen.fill_rect(area.x, area.y, area.w, area.h, ' ', theme.normal);
+    let hidden_tag = if ex.show_hidden { ".*" } else { "" };
+    let filter_tag = if !ex.filter.is_empty() {
+        format!(" [filter: {}]", ex.filter)
+    } else {
+        String::new()
+    };
     let header = format!(
-        " Ex: {}  [Enter:open  -:up  a:file  d:dir  c:copy  r:move/rename  D:del  C-o/q:back]",
-        ex.dir.display()
+        " Ex{}: {}{}  [Enter:open o/v/t:split/tab -:up a:file d:dir c:cp r:mv D:del .:hidden /:flt]",
+        hidden_tag,
+        ex.dir.display(),
+        filter_tag
     );
     screen.fill_rect(area.x, area.y, area.w, 1, ' ', theme.statusline);
     screen.put_str(area.x, area.y, &header, theme.statusline, area.w);
 
-    let prompt_h: u16 = if ex.prompt.is_some() { 1 } else { 0 };
+    let prompt_h: u16 = if ex.prompt.is_some() || ex.filtering { 1 } else { 0 };
     let list_h = area.h.saturating_sub(1 + prompt_h) as usize;
     let start = ex.selected.saturating_sub(list_h / 2);
     for i in 0..list_h {
@@ -554,6 +645,11 @@ fn render_explorer(screen: &mut crate::term::Screen, ex: &ExplorerState, area: R
         let py = area.y + area.h - 1;
         screen.fill_rect(area.x, py, area.w, 1, ' ', theme.pmenu);
         let msg = format!(" {} {}", p.label, p.input);
+        screen.put_str(area.x, py, &msg, theme.pmenu, area.w);
+    } else if ex.filtering {
+        let py = area.y + area.h - 1;
+        screen.fill_rect(area.x, py, area.w, 1, ' ', theme.pmenu);
+        let msg = format!(" /{}", ex.filter);
         screen.put_str(area.x, py, &msg, theme.pmenu, area.w);
     }
 }
@@ -640,6 +736,10 @@ fn render_cmdline(ed: &mut Editor, w: u16, h: u16, theme: &Theme) {
             let prefix = if forward { '/' } else { '?' };
             let s = format!("{}{}", prefix, ed.search_input);
             ed.screen.put_str(0, y, &s, theme.normal, w);
+        }
+        Mode::RenamePrompt => {
+            let s = format!("Rename '{}' to: {}", ed.rename_old, ed.rename_input);
+            ed.screen.put_str(0, y, &s, theme.pmenu, w);
         }
         _ => {
             if !ed.status_msg.is_empty() {

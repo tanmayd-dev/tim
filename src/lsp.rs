@@ -26,6 +26,22 @@ pub struct CompletionItem {
     pub label: String,
     pub detail: Option<String>,
     pub insert_text: Option<String>,
+    pub is_snippet: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextEditItem {
+    pub start_line: usize,
+    pub start_col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodeActionItem {
+    pub title: String,
+    pub edits: Vec<(PathBuf, Vec<TextEditItem>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,22 +58,37 @@ pub enum LspEvent {
         items: Vec<Diagnostic>,
     },
     Completion {
+        #[allow(dead_code)]
         req_id: i64,
         items: Vec<CompletionItem>,
     },
     Locations {
         req_id: i64,
-        kind: &'static str,
         items: Vec<LocationItem>,
     },
     Hover {
         req_id: i64,
         text: String,
     },
-    Formatting {
+    WorkspaceEdit {
         req_id: i64,
-        uri: String,
-        edits: Vec<(usize, usize, usize, usize, String)>,
+        edits: Vec<(PathBuf, Vec<TextEditItem>)>,
+    },
+    CodeActions {
+        req_id: i64,
+        items: Vec<CodeActionItem>,
+    },
+    Empty {
+        req_id: i64,
+    },
+    Error {
+        req_id: i64,
+        message: String,
+    },
+    ServerRequest {
+        server: &'static str,
+        id: Value,
+        method: String,
     },
 }
 
@@ -65,7 +96,6 @@ struct LspClient {
     name: &'static str,
     child: Child,
     stdin: ChildStdin,
-    root: PathBuf,
     initialized: bool,
     opened_uris: HashMap<String, i32>,
 }
@@ -144,7 +174,6 @@ impl LspManager {
                     name: srv.name,
                     child,
                     stdin,
-                    root: root.clone(),
                     initialized: false,
                     opened_uris: HashMap::new(),
                 };
@@ -155,13 +184,19 @@ impl LspManager {
                     "processId": std::process::id(),
                     "rootUri": root_uri,
                     "capabilities": {
+                        "workspace": {
+                            "applyEdit": true,
+                            "workspaceEdit": { "documentChanges": true }
+                        },
                         "textDocument": {
-                            "completion": { "completionItem": { "snippetSupport": false } },
+                            "completion": { "completionItem": { "snippetSupport": true } },
                             "publishDiagnostics": {},
-                            "definition": {},
+                            "definition": { "linkSupport": true },
                             "references": {},
-                            "documentSymbol": {},
+                            "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                             "hover": {},
+                            "rename": { "prepareSupport": false },
+                            "codeAction": {},
                             "formatting": {}
                         }
                     },
@@ -334,6 +369,90 @@ impl LspManager {
         self.request_pos("hover", "textDocument/hover", ft, file, line, col)
     }
 
+    pub fn request_rename(
+        &mut self,
+        ft: &str,
+        file: &Path,
+        line: usize,
+        col: usize,
+        new_name: &str,
+    ) -> Option<i64> {
+        let uri = path_to_uri(file);
+        for srv in config::LSP_SERVERS {
+            if !srv.filetypes.contains(&ft) {
+                continue;
+            }
+            if let Some(c) = self.clients.get_mut(srv.name) {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.pending.insert(id, ("rename", uri.clone()));
+                let _ = send_request(
+                    &mut c.stdin,
+                    id,
+                    "textDocument/rename",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": line, "character": col },
+                        "newName": new_name
+                    }),
+                );
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    pub fn request_code_action(
+        &mut self,
+        ft: &str,
+        file: &Path,
+        line: usize,
+        col: usize,
+        diags: &[Diagnostic],
+    ) -> Option<i64> {
+        let uri = path_to_uri(file);
+        for srv in config::LSP_SERVERS {
+            if !srv.filetypes.contains(&ft) {
+                continue;
+            }
+            if let Some(c) = self.clients.get_mut(srv.name) {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.pending.insert(id, ("codeAction", uri.clone()));
+                let diag_vals: Vec<Value> = diags
+                    .iter()
+                    .filter(|d| d.line == line)
+                    .map(|d| {
+                        json!({
+                            "range": {
+                                "start": { "line": d.line, "character": d.col },
+                                "end": { "line": d.line, "character": d.end_col }
+                            },
+                            "severity": d.severity,
+                            "message": d.message,
+                            "source": d.source
+                        })
+                    })
+                    .collect();
+                let _ = send_request(
+                    &mut c.stdin,
+                    id,
+                    "textDocument/codeAction",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "range": {
+                            "start": { "line": line, "character": col },
+                            "end": { "line": line, "character": col }
+                        },
+                        "context": { "diagnostics": diag_vals }
+                    }),
+                );
+                return Some(id);
+            }
+        }
+        None
+    }
+
     fn request_pos(
         &mut self,
         kind: &'static str,
@@ -373,6 +492,25 @@ impl LspManager {
             match &ev {
                 LspEvent::Diagnostics { uri, items } => {
                     self.diagnostics.insert(uri.clone(), items.clone());
+                }
+                LspEvent::ServerRequest { server, id, method } => {
+                    if let Some(c) = self.clients.get_mut(*server) {
+                        let result = if method == "workspace/configuration" {
+                            json!([{}])
+                        } else {
+                            Value::Null
+                        };
+                        let body = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result
+                        }));
+                        if let Ok(body) = body {
+                            let _ = write!(c.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body);
+                            let _ = c.stdin.flush();
+                        }
+                    }
+                    continue;
                 }
                 _ => {}
             }
@@ -483,7 +621,15 @@ fn reader_loop(srv_name: &'static str, stdout: std::process::ChildStdout, tx: mp
         let Ok(msg) = serde_json::from_slice::<Value>(&buf) else { continue };
 
         if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
-            if method == "textDocument/publishDiagnostics" {
+            if let Some(id) = msg.get("id") {
+                if !id.is_null() {
+                    let _ = tx.send(LspEvent::ServerRequest {
+                        server: srv_name,
+                        id: id.clone(),
+                        method: method.to_string(),
+                    });
+                }
+            } else if method == "textDocument/publishDiagnostics" {
                 if let Some(params) = msg.get("params") {
                     let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("").to_string();
                     let mut items = Vec::new();
@@ -491,16 +637,26 @@ fn reader_loop(srv_name: &'static str, stdout: std::process::ChildStdout, tx: mp
                         for d in arr {
                             let line = d.pointer("/range/start/line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                             let col = d.pointer("/range/start/character").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                            let end_col = d.pointer("/range/end/character").and_then(|v| v.as_u64()).unwrap_or(col as u64) as usize;
+                            let end_line = d.pointer("/range/end/line").and_then(|v| v.as_u64()).unwrap_or(line as u64) as usize;
+                            let end_col = if end_line == line {
+                                d.pointer("/range/end/character").and_then(|v| v.as_u64()).unwrap_or((col + 1) as u64) as usize
+                            } else {
+                                usize::MAX
+                            };
                             let sev = d.get("severity").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
                             let message = d.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let source = d
+                                .get("source")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(srv_name)
+                                .to_string();
                             items.push(Diagnostic {
                                 line,
                                 col,
-                                end_col,
+                                end_col: end_col.max(col + 1),
                                 severity: sev,
                                 message,
-                                source: srv_name.to_string(),
+                                source,
                             });
                         }
                     }
@@ -508,9 +664,44 @@ fn reader_loop(srv_name: &'static str, stdout: std::process::ChildStdout, tx: mp
                 }
             }
         } else if let Some(req_id) = msg.get("id").and_then(|v| v.as_i64()) {
+            if let Some(err) = msg.get("error") {
+                let message = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("LSP error")
+                    .to_string();
+                let _ = tx.send(LspEvent::Error { req_id, message });
+                continue;
+            }
             let Some(res) = msg.get("result") else { continue };
             if res.is_null() {
+                let _ = tx.send(LspEvent::Empty { req_id });
                 continue;
+            }
+            // Try WorkspaceEdit (rename)
+            if res.get("changes").is_some() || res.get("documentChanges").is_some() {
+                let edits = parse_workspace_edit(res);
+                let _ = tx.send(LspEvent::WorkspaceEdit { req_id, edits });
+                continue;
+            }
+            // Try CodeAction[]
+            if let Some(arr) = res.as_array() {
+                if arr.first().and_then(|x| x.get("title")).is_some()
+                    && (arr.first().and_then(|x| x.get("edit")).is_some()
+                        || arr.first().and_then(|x| x.get("kind")).is_some()
+                        || arr.first().and_then(|x| x.get("command")).is_some())
+                {
+                    let actions: Vec<CodeActionItem> = arr
+                        .iter()
+                        .filter_map(|a| {
+                            let title = a.get("title")?.as_str()?.to_string();
+                            let edits = a.get("edit").map(parse_workspace_edit).unwrap_or_default();
+                            Some(CodeActionItem { title, edits })
+                        })
+                        .collect();
+                    let _ = tx.send(LspEvent::CodeActions { req_id, items: actions });
+                    continue;
+                }
             }
             // Try completion
             if let Some(arr) = res.get("items").and_then(|v| v.as_array()).or_else(|| res.as_array()) {
@@ -518,10 +709,17 @@ fn reader_loop(srv_name: &'static str, stdout: std::process::ChildStdout, tx: mp
                     let items = arr
                         .iter()
                         .filter_map(|x| {
+                            let is_snippet = x.get("insertTextFormat").and_then(|v| v.as_u64()) == Some(2);
+                            let insert_text = x
+                                .pointer("/textEdit/newText")
+                                .and_then(|d| d.as_str())
+                                .or_else(|| x.get("insertText").and_then(|d| d.as_str()))
+                                .map(|s| s.to_string());
                             Some(CompletionItem {
                                 label: x.get("label")?.as_str()?.to_string(),
                                 detail: x.get("detail").and_then(|d| d.as_str()).map(|s| s.to_string()),
-                                insert_text: x.get("insertText").and_then(|d| d.as_str()).map(|s| s.to_string()),
+                                insert_text,
+                                is_snippet,
                             })
                         })
                         .collect();
@@ -531,13 +729,7 @@ fn reader_loop(srv_name: &'static str, stdout: std::process::ChildStdout, tx: mp
             }
             // Try hover
             if let Some(contents) = res.get("contents") {
-                let text = if let Some(s) = contents.as_str() {
-                    s.to_string()
-                } else if let Some(s) = contents.get("value").and_then(|v| v.as_str()) {
-                    s.to_string()
-                } else {
-                    String::new()
-                };
+                let text = extract_hover_text(contents);
                 if !text.is_empty() {
                     let _ = tx.send(LspEvent::Hover { req_id, text });
                     continue;
@@ -547,48 +739,138 @@ fn reader_loop(srv_name: &'static str, stdout: std::process::ChildStdout, tx: mp
             let mut locs = Vec::new();
             let list: Vec<&Value> = if let Some(arr) = res.as_array() {
                 arr.iter().collect()
-            } else if res.get("uri").is_some() {
+            } else if res.get("uri").is_some() || res.get("targetUri").is_some() {
                 vec![res]
             } else {
                 Vec::new()
             };
             for item in list {
-                if let Some(uri) = item.get("uri").and_then(|u| u.as_str()) {
-                    let line = item.pointer("/range/start/line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let col = item.pointer("/range/start/character").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let p = uri_to_path(uri);
-                    locs.push(LocationItem {
-                        label: format!("{}:{}", p.display(), line + 1),
-                        path: p,
-                        line,
-                        col,
-                    });
-                } else if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
-                    let line = item
-                        .pointer("/location/range/start/line")
-                        .or_else(|| item.pointer("/selectionRange/start/line"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
-                    let col = item
-                        .pointer("/location/range/start/character")
-                        .or_else(|| item.pointer("/selectionRange/start/character"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
-                    locs.push(LocationItem {
-                        path: PathBuf::new(),
-                        line,
-                        col,
-                        label: format!("{}: {}", line + 1, name),
-                    });
-                }
+                collect_locations_or_symbols(item, 0, &mut locs);
             }
             if !locs.is_empty() {
-                let _ = tx.send(LspEvent::Locations {
-                    req_id,
-                    kind: "loc",
-                    items: locs,
-                });
+                let _ = tx.send(LspEvent::Locations { req_id, items: locs });
+            } else {
+                let _ = tx.send(LspEvent::Empty { req_id });
             }
         }
     }
+}
+
+fn extract_hover_text(contents: &Value) -> String {
+    if let Some(s) = contents.as_str() {
+        s.to_string()
+    } else if let Some(s) = contents.get("value").and_then(|v| v.as_str()) {
+        s.to_string()
+    } else if let Some(arr) = contents.as_array() {
+        arr.iter()
+            .filter_map(|v| {
+                if let Some(s) = v.as_str() {
+                    Some(s.to_string())
+                } else {
+                    v.get("value").and_then(|x| x.as_str()).map(|s| s.to_string())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    } else {
+        String::new()
+    }
+}
+
+fn collect_locations_or_symbols(item: &Value, depth: usize, out: &mut Vec<LocationItem>) {
+    if let Some(uri) = item.get("uri").and_then(|u| u.as_str()) {
+        let line = item.pointer("/range/start/line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let col = item.pointer("/range/start/character").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let p = uri_to_path(uri);
+        out.push(LocationItem {
+            label: format!("{}:{}", p.display(), line + 1),
+            path: p,
+            line,
+            col,
+        });
+    } else if let Some(uri) = item.get("targetUri").and_then(|u| u.as_str()) {
+        let range = item
+            .get("targetSelectionRange")
+            .or_else(|| item.get("targetRange"));
+        let line = range.and_then(|r| r.pointer("/start/line")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let col = range.and_then(|r| r.pointer("/start/character")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let p = uri_to_path(uri);
+        out.push(LocationItem {
+            label: format!("{}:{}", p.display(), line + 1),
+            path: p,
+            line,
+            col,
+        });
+    } else if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+        let line = item
+            .pointer("/location/range/start/line")
+            .or_else(|| item.pointer("/selectionRange/start/line"))
+            .or_else(|| item.pointer("/range/start/line"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let col = item
+            .pointer("/location/range/start/character")
+            .or_else(|| item.pointer("/selectionRange/start/character"))
+            .or_else(|| item.pointer("/range/start/character"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let indent = "  ".repeat(depth);
+        out.push(LocationItem {
+            path: PathBuf::new(),
+            line,
+            col,
+            label: format!("{:>4}: {}{}", line + 1, indent, name),
+        });
+        if let Some(children) = item.get("children").and_then(|c| c.as_array()) {
+            for ch in children {
+                collect_locations_or_symbols(ch, depth + 1, out);
+            }
+        }
+    }
+}
+
+fn parse_text_edits(arr: &[Value]) -> Vec<TextEditItem> {
+    arr.iter()
+        .filter_map(|e| {
+            let start_line = e.pointer("/range/start/line")?.as_u64()? as usize;
+            let start_col = e.pointer("/range/start/character")?.as_u64()? as usize;
+            let end_line = e.pointer("/range/end/line")?.as_u64()? as usize;
+            let end_col = e.pointer("/range/end/character")?.as_u64()? as usize;
+            let new_text = e.get("newText")?.as_str()?.to_string();
+            Some(TextEditItem {
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+                new_text,
+            })
+        })
+        .collect()
+}
+
+fn parse_workspace_edit(val: &Value) -> Vec<(PathBuf, Vec<TextEditItem>)> {
+    let mut result = Vec::new();
+    if let Some(changes) = val.get("changes").and_then(|c| c.as_object()) {
+        for (uri, edits_val) in changes {
+            if let Some(arr) = edits_val.as_array() {
+                let edits = parse_text_edits(arr);
+                if !edits.is_empty() {
+                    result.push((uri_to_path(uri), edits));
+                }
+            }
+        }
+    }
+    if let Some(doc_changes) = val.get("documentChanges").and_then(|c| c.as_array()) {
+        for dc in doc_changes {
+            if let Some(uri) = dc.pointer("/textDocument/uri").and_then(|u| u.as_str()) {
+                if let Some(arr) = dc.get("edits").and_then(|e| e.as_array()) {
+                    let edits = parse_text_edits(arr);
+                    if !edits.is_empty() {
+                        result.push((uri_to_path(uri), edits));
+                    }
+                }
+            }
+        }
+    }
+    result
 }

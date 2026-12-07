@@ -2,6 +2,7 @@
 
 use crate::theme::{Style, Theme};
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
     Normal,

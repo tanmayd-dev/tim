@@ -95,6 +95,101 @@ impl UndoTree {
             None
         }
     }
+
+    pub fn tree_entries(&self, saved_id: usize) -> Vec<UndoTreeEntry> {
+        let now = now_secs();
+        let mut out = Vec::new();
+        // Walk in reverse chronological (newest first) or DFS with branch depth
+        // Using reverse-DFS from root gives a clean tree where newest branches appear at top.
+        fn walk(
+            tree: &UndoTree,
+            id: usize,
+            depth: usize,
+            prefix: &str,
+            is_last: bool,
+            now: u64,
+            saved_id: usize,
+            out: &mut Vec<UndoTreeEntry>,
+        ) {
+            let node = &tree.nodes[id];
+            let branch = if id == 0 && tree.nodes.len() == 1 {
+                "".to_string()
+            } else if depth == 0 {
+                "".to_string()
+            } else if is_last {
+                format!("{}└─", prefix)
+            } else {
+                format!("{}├─", prefix)
+            };
+            let child_prefix = if depth == 0 {
+                String::new()
+            } else if is_last {
+                format!("{}  ", prefix)
+            } else {
+                format!("{}│ ", prefix)
+            };
+
+            let age = format_age(now.saturating_sub(node.timestamp));
+            let delta = if let Some(pid) = node.parent {
+                let plen = tree.nodes[pid].lines.len() as isize;
+                let clen = node.lines.len() as isize;
+                let diff = clen - plen;
+                if diff > 0 {
+                    format!("+{}L", diff)
+                } else if diff < 0 {
+                    format!("{}L", diff)
+                } else {
+                    format!("{}L", clen)
+                }
+            } else {
+                "orig".to_string()
+            };
+
+            out.push(UndoTreeEntry {
+                id,
+                seq: node.seq,
+                graph: branch,
+                age,
+                delta,
+                is_current: id == tree.current,
+                is_saved: id == saved_id,
+            });
+
+            let children = &node.children;
+            for (i, &cid) in children.iter().rev().enumerate() {
+                let last_child = i + 1 == children.len();
+                walk(tree, cid, depth + 1, &child_prefix, last_child, now, saved_id, out);
+            }
+        }
+        walk(self, 0, 0, "", true, now, saved_id, &mut out);
+        out.reverse();
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UndoTreeEntry {
+    pub id: usize,
+    pub seq: usize,
+    pub graph: String,
+    pub age: String,
+    pub delta: String,
+    pub is_current: bool,
+    pub is_saved: bool,
+}
+
+fn format_age(secs: u64) -> String {
+    if secs < 5 {
+        "now".to_string()
+    } else if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
 }
 
 pub struct Buffer {
@@ -105,6 +200,7 @@ pub struct Buffer {
     pub modifiable: bool,
     pub filetype: String,
     pub undo: UndoTree,
+    pub saved_node_id: usize,
     pub marks: HashMap<char, Cursor>,
     pub folded_ranges: Vec<(usize, usize)>,
     pub version: i32,
@@ -123,6 +219,7 @@ impl Buffer {
             modifiable: true,
             filetype: String::new(),
             undo: UndoTree::new(lines, Cursor::default()),
+            saved_node_id: 0,
             marks: HashMap::new(),
             folded_ranges: Vec::new(),
             version: 1,
@@ -164,6 +261,7 @@ impl Buffer {
             }
         }
 
+        let saved_node_id = undo.current;
         Ok(Self {
             id,
             path: Some(abs),
@@ -172,6 +270,7 @@ impl Buffer {
             modifiable: true,
             filetype,
             undo,
+            saved_node_id,
             marks: HashMap::new(),
             folded_ranges: Vec::new(),
             version: 1,
@@ -258,6 +357,7 @@ impl Buffer {
         content.push('\n');
         fs::write(&target, content)?;
         self.modified = false;
+        self.saved_node_id = self.undo.current;
         self.mtime = fs::metadata(&target).ok().and_then(|m| m.modified().ok());
 
         if undofile {

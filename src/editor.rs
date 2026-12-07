@@ -13,7 +13,7 @@ use crate::config::{self, Options};
 use crate::explorer::{ExplorerPrompt, ExplorerPromptKind, ExplorerState};
 use crate::format::format_text;
 use crate::git::{self, DiffSign};
-use crate::lsp::{CompletionItem, LspEvent, LspManager};
+use crate::lsp::{CodeActionItem, CompletionItem, LspEvent, LspManager, TextEditItem};
 use crate::picker::{
     collect_files, colorscheme_items, git_status_items, help_items, location_items, refactor_items,
     PickerItem, PickerKind, PickerState,
@@ -35,6 +35,37 @@ pub enum Mode {
     Explorer,
     Picker,
     Terminal,
+    UndoTree,
+    RenamePrompt,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetStop {
+    pub index: usize,
+    pub row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SnippetSession {
+    pub stops: Vec<SnippetStop>,
+    pub current: usize,
+    pub placeholder_active: bool,
+}
+
+impl SnippetSession {
+    pub fn current_range(&self) -> Option<(usize, usize, usize)> {
+        if !self.placeholder_active {
+            return None;
+        }
+        let s = self.stops.get(self.current)?;
+        if s.start_col < s.end_col {
+            Some((s.row, s.start_col, s.end_col))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +113,9 @@ pub struct Editor {
     pub yank_until: Option<Instant>,
 
     pub last_edit_keys: Vec<Key>,
+    pub replaying_dot: bool,
+    pub recording_edit: bool,
+    pub current_edit_keys: Vec<Key>,
     pub recording_reg: Option<char>,
     pub macros: HashMap<char, Vec<Key>>,
     pub last_macro: Option<char>,
@@ -92,12 +126,19 @@ pub struct Editor {
     pub picker: Option<PickerState>,
     pub last_picker: Option<PickerState>,
     pub show_undotree: bool,
+    pub undotree_selected: usize,
+
+    pub rename_old: String,
+    pub rename_input: String,
+    pub pending_code_actions: Vec<CodeActionItem>,
 
     pub lsp: LspManager,
     pub comp_items: Vec<CompletionItem>,
     pub comp_selected: usize,
     pub last_insert_at: Option<Instant>,
     pub comp_triggered: bool,
+    pub active_snippet: Option<SnippetSession>,
+    pub last_autoread_check: Instant,
 
     pub diff_cache: HashMap<usize, HashMap<usize, DiffSign>>,
     pub git_branch: Option<String>,
@@ -111,26 +152,32 @@ impl Editor {
     pub fn new(w: u16, h: u16, files: Vec<PathBuf>) -> Self {
         let options = Options::default();
         let theme = find_theme(config::DEFAULT_COLORSCHEME).unwrap();
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let cursor_store = load_cursor_store();
 
+        let mut initial_dir: Option<PathBuf> = None;
         let mut buffers = Vec::new();
         let mut next_buf_id = 1;
-        if files.is_empty() {
+        for f in files {
+            if f.is_dir() {
+                let canon = fs::canonicalize(&f).unwrap_or(f);
+                cwd = canon.clone();
+                initial_dir = Some(canon);
+                continue;
+            }
+            let mut b = Buffer::from_file(next_buf_id, f, options.undofile)
+                .unwrap_or_else(|_| Buffer::empty(next_buf_id));
+            if let Some(p) = &b.path {
+                if let Some(&saved_c) = cursor_store.get(&p.to_string_lossy().to_string()) {
+                    b.marks.insert('"', saved_c);
+                }
+            }
+            buffers.push(b);
+            next_buf_id += 1;
+        }
+        if buffers.is_empty() {
             buffers.push(Buffer::empty(next_buf_id));
             next_buf_id += 1;
-        } else {
-            for f in files {
-                let mut b = Buffer::from_file(next_buf_id, f, options.undofile)
-                    .unwrap_or_else(|_| Buffer::empty(next_buf_id));
-                if let Some(p) = &b.path {
-                    if let Some(&saved_c) = cursor_store.get(&p.to_string_lossy().to_string()) {
-                        b.marks.insert('"', saved_c);
-                    }
-                }
-                buffers.push(b);
-                next_buf_id += 1;
-            }
         }
 
         let first_buf_id = buffers[0].id;
@@ -178,6 +225,9 @@ impl Editor {
             yank_highlight: None,
             yank_until: None,
             last_edit_keys: Vec::new(),
+            replaying_dot: false,
+            recording_edit: false,
+            current_edit_keys: Vec::new(),
             recording_reg: None,
             macros: HashMap::new(),
             last_macro: None,
@@ -187,11 +237,17 @@ impl Editor {
             picker: None,
             last_picker: None,
             show_undotree: false,
+            undotree_selected: 0,
+            rename_old: String::new(),
+            rename_input: String::new(),
+            pending_code_actions: Vec::new(),
             lsp: LspManager::new(),
             comp_items: Vec::new(),
             comp_selected: 0,
             last_insert_at: None,
             comp_triggered: false,
+            active_snippet: None,
+            last_autoread_check: Instant::now(),
             diff_cache: HashMap::new(),
             git_branch,
             terminals: HashMap::new(),
@@ -201,6 +257,10 @@ impl Editor {
         };
 
         ed.refresh_buffer_integrations(first_buf_id);
+        if let Some(dir) = initial_dir {
+            ed.explorer = Some(ExplorerState::open(dir));
+            ed.mode = Mode::Explorer;
+        }
         ed
     }
 
@@ -248,6 +308,17 @@ impl Editor {
             }
         }
 
+        // Autoread check every 1s
+        if self.options.autoread && now.duration_since(self.last_autoread_check) >= Duration::from_millis(1000) {
+            self.last_autoread_check = now;
+            if self.current_buffer_mut().check_autoread() {
+                let c = self.active_cursor();
+                self.set_cursor(c);
+                self.notify_lsp_change();
+                self.set_msg("File reloaded from disk");
+            }
+        }
+
         // Poll PTY terminals
         for pty in self.terminals.values_mut() {
             pty.poll_output();
@@ -269,19 +340,25 @@ impl Editor {
                         self.comp_selected = 0;
                     }
                 }
-                LspEvent::Locations { req_id, items, .. } => {
+                LspEvent::Locations { req_id, items } => {
                     if let Some((kind, _)) = self.lsp.take_pending(req_id) {
-                        if items.len() == 1 && kind == "definition" {
+                        if items.is_empty() {
+                            self.set_msg(format!("LSP: No {} found", kind));
+                        } else if items.len() == 1 && kind == "definition" {
                             let loc = &items[0];
                             if !loc.path.as_os_str().is_empty() {
                                 self.open_file_in_current_window(loc.path.clone());
                             }
                             self.set_cursor(Cursor { row: loc.line, col: loc.col });
                         } else {
-                            let title = if kind == "symbols" { "Document Symbols" } else { "LSP Locations" };
+                            let (pkind, title) = if kind == "symbols" {
+                                (PickerKind::LspSymbols, "Document Symbols")
+                            } else {
+                                (PickerKind::LspLocations, "LSP Locations")
+                            };
                             let pitems = location_items(items);
                             self.picker = Some(PickerState::new(
-                                PickerKind::LspLocations,
+                                pkind,
                                 title,
                                 self.cwd.clone(),
                                 pitems,
@@ -290,9 +367,59 @@ impl Editor {
                         }
                     }
                 }
-                LspEvent::Hover { text, .. } => {
-                    let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-                    self.popup_info = Some(("Hover".to_string(), lines));
+                LspEvent::Hover { req_id, text } => {
+                    let _ = self.lsp.take_pending(req_id);
+                    if text.trim().is_empty() {
+                        self.set_msg("LSP: No hover info");
+                    } else {
+                        let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+                        self.popup_info = Some(("Hover".to_string(), lines));
+                    }
+                }
+                LspEvent::WorkspaceEdit { req_id, edits } => {
+                    let _ = self.lsp.take_pending(req_id);
+                    if edits.is_empty() {
+                        self.set_msg("LSP: Rename produced no edits");
+                    } else {
+                        let (files, total) = self.apply_workspace_edits(edits);
+                        self.set_msg(format!("Renamed across {} file(s) ({} edit(s))", files, total));
+                    }
+                }
+                LspEvent::CodeActions { req_id, items } => {
+                    let _ = self.lsp.take_pending(req_id);
+                    if items.is_empty() {
+                        self.set_msg("LSP: No code actions available");
+                    } else {
+                        let pitems: Vec<PickerItem> = items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, a)| PickerItem {
+                                display: a.title.clone(),
+                                path: None,
+                                line: None,
+                                col: None,
+                                buf_id: None,
+                                action: Some(i.to_string()),
+                            })
+                            .collect();
+                        self.pending_code_actions = items;
+                        self.picker = Some(PickerState::new(
+                            PickerKind::CodeActions,
+                            "Code Actions",
+                            self.cwd.clone(),
+                            pitems,
+                        ));
+                        self.mode = Mode::Picker;
+                    }
+                }
+                LspEvent::Empty { req_id } => {
+                    if let Some((kind, _)) = self.lsp.take_pending(req_id) {
+                        self.set_msg(format!("LSP: No {} found", kind));
+                    }
+                }
+                LspEvent::Error { req_id, message } => {
+                    let _ = self.lsp.take_pending(req_id);
+                    self.set_msg(format!("LSP error: {}", message));
                 }
                 _ => {}
             }
@@ -306,6 +433,9 @@ impl Editor {
                 // VimResized autocmd: equalize splits
                 for tab in &mut self.tabs {
                     tab.layout.equalize();
+                }
+                for pty in self.terminals.values() {
+                    pty.resize(w, h.saturating_sub(2));
                 }
             }
             Event::Mouse(m) => {
@@ -365,6 +495,10 @@ impl Editor {
             return;
         }
 
+        if self.recording_edit && !self.replaying_dot {
+            self.current_edit_keys.push(key);
+        }
+
         match self.mode {
             Mode::Normal => self.handle_normal(key),
             Mode::Insert => self.handle_insert(key),
@@ -374,6 +508,90 @@ impl Editor {
             Mode::Explorer => self.handle_explorer(key),
             Mode::Picker => self.handle_picker(key),
             Mode::Terminal => self.handle_terminal(key),
+            Mode::UndoTree => self.handle_undotree(key),
+            Mode::RenamePrompt => self.handle_rename_prompt(key),
+        }
+    }
+
+    fn handle_undotree(&mut self, key: Key) {
+        let saved_id = self.current_buffer().saved_node_id;
+        let entries = self.current_buffer().undo.tree_entries(saved_id);
+        if entries.is_empty() {
+            self.mode = Mode::Normal;
+            self.show_undotree = false;
+            return;
+        }
+        match key {
+            Key::Esc | Key::Char('q') => {
+                self.show_undotree = false;
+                self.mode = Mode::Normal;
+                self.screen.invalidate_all();
+            }
+            Key::Char('j') | Key::Down => {
+                if self.undotree_selected + 1 < entries.len() {
+                    self.undotree_selected += 1;
+                    let nid = entries[self.undotree_selected].id;
+                    self.checkout_undo_node(nid);
+                }
+            }
+            Key::Char('k') | Key::Up => {
+                if self.undotree_selected > 0 {
+                    self.undotree_selected -= 1;
+                    let nid = entries[self.undotree_selected].id;
+                    self.checkout_undo_node(nid);
+                }
+            }
+            Key::Char('g') | Key::Home => {
+                self.undotree_selected = 0;
+                let nid = entries[0].id;
+                self.checkout_undo_node(nid);
+            }
+            Key::Char('G') | Key::End => {
+                self.undotree_selected = entries.len() - 1;
+                let nid = entries[self.undotree_selected].id;
+                self.checkout_undo_node(nid);
+            }
+            Key::Enter => {
+                if let Some(ent) = entries.get(self.undotree_selected) {
+                    self.checkout_undo_node(ent.id);
+                }
+                self.mode = Mode::Normal;
+                self.show_undotree = false;
+                self.screen.invalidate_all();
+            }
+            Key::Char(' ') => {
+                // Allow <leader>u to close from UndoTree mode
+                self.show_undotree = false;
+                self.mode = Mode::Normal;
+                self.screen.invalidate_all();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_rename_prompt(&mut self, key: Key) {
+        match key {
+            Key::Esc => {
+                self.rename_input.clear();
+                self.rename_old.clear();
+                self.mode = Mode::Normal;
+            }
+            Key::Backspace => {
+                self.rename_input.pop();
+            }
+            Key::Enter => {
+                let new_name = self.rename_input.trim().to_string();
+                self.rename_input.clear();
+                self.rename_old.clear();
+                self.mode = Mode::Normal;
+                if !new_name.is_empty() {
+                    self.submit_lsp_rename(&new_name);
+                }
+            }
+            Key::Char(c) => {
+                self.rename_input.push(c);
+            }
+            _ => {}
         }
     }
 
@@ -412,6 +630,31 @@ impl Editor {
             return;
         }
 
+        // Handle active explorer filter
+        if self.explorer.as_ref().unwrap().filtering {
+            let ex = self.explorer.as_mut().unwrap();
+            match key {
+                Key::Esc => {
+                    ex.filtering = false;
+                    ex.filter.clear();
+                    ex.reload();
+                }
+                Key::Enter => {
+                    ex.filtering = false;
+                }
+                Key::Backspace => {
+                    ex.filter.pop();
+                    ex.reload();
+                }
+                Key::Char(c) => {
+                    ex.filter.push(c);
+                    ex.reload();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Handle active explorer prompt (create file/dir, rename/move, copy, confirm delete)
         if self.explorer.as_ref().unwrap().prompt.is_some() {
             match key {
@@ -433,14 +676,24 @@ impl Editor {
                         if confirmed {
                             if let Some(ent) = target {
                                 if ent.name != "../" {
-                                    let _ = if ent.is_dir {
+                                    let res = if ent.is_dir {
                                         fs::remove_dir_all(&ent.path)
                                     } else {
                                         fs::remove_file(&ent.path)
                                     };
-                                    ex.reload();
+                                    match res {
+                                        Ok(()) => {
+                                            ex.reload();
+                                            self.set_msg(format!("Deleted: {}", ent.name));
+                                        }
+                                        Err(e) => {
+                                            self.set_msg(format!("Delete error: {}", e));
+                                        }
+                                    }
                                 }
                             }
+                        } else {
+                            self.set_msg("Delete cancelled");
                         }
                     } else {
                         p.input.push(c);
@@ -453,41 +706,79 @@ impl Editor {
                     if input.is_empty() {
                         return;
                     }
-                    let dest = if std::path::Path::new(&input).is_absolute() {
-                        PathBuf::from(&input)
+                    let is_trailing_slash = input.ends_with('/');
+                    let clean_input = input.trim_end_matches('/');
+                    let dest = if std::path::Path::new(clean_input).is_absolute() {
+                        PathBuf::from(clean_input)
                     } else {
-                        ex.dir.join(&input)
+                        ex.dir.join(clean_input)
                     };
+                    let dest_name = dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string());
                     match p.kind {
-                        ExplorerPromptKind::CreateFile => {
-                            if let Some(parent) = dest.parent() {
-                                let _ = fs::create_dir_all(parent);
+                        ExplorerPromptKind::CreateFile if !is_trailing_slash => {
+                            let res = (|| -> std::io::Result<()> {
+                                if let Some(parent) = dest.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                if !dest.exists() {
+                                    fs::File::create(&dest)?;
+                                }
+                                Ok(())
+                            })();
+                            match res {
+                                Ok(()) => {
+                                    ex.reload_and_select(dest_name.as_deref());
+                                    self.set_msg(format!("Created file: {}", dest.display()));
+                                }
+                                Err(e) => self.set_msg(format!("Create file error: {}", e)),
                             }
-                            if !dest.exists() {
-                                let _ = fs::File::create(&dest);
-                            }
-                            ex.reload();
                         }
-                        ExplorerPromptKind::CreateDir => {
-                            let _ = fs::create_dir_all(&dest);
-                            ex.reload();
+                        ExplorerPromptKind::CreateFile | ExplorerPromptKind::CreateDir => {
+                            match fs::create_dir_all(&dest) {
+                                Ok(()) => {
+                                    ex.reload_and_select(dest_name.as_deref());
+                                    self.set_msg(format!("Created dir: {}", dest.display()));
+                                }
+                                Err(e) => self.set_msg(format!("Create dir error: {}", e)),
+                            }
                         }
                         ExplorerPromptKind::Rename => {
                             if let Some(ent) = ex.current().cloned() {
                                 if ent.name != "../" {
-                                    if let Some(parent) = dest.parent() {
-                                        let _ = fs::create_dir_all(parent);
+                                    let res = (|| -> std::io::Result<()> {
+                                        if let Some(parent) = dest.parent() {
+                                            fs::create_dir_all(parent)?;
+                                        }
+                                        fs::rename(&ent.path, &dest)
+                                    })();
+                                    match res {
+                                        Ok(()) => {
+                                            for b in &mut self.buffers {
+                                                if b.path.as_ref() == Some(&ent.path) {
+                                                    b.path = Some(dest.clone());
+                                                }
+                                            }
+                                            let ex = self.explorer.as_mut().unwrap();
+                                            ex.reload_and_select(dest_name.as_deref());
+                                            self.set_msg(format!("Renamed to: {}", dest.display()));
+                                        }
+                                        Err(e) => self.set_msg(format!("Rename error: {}", e)),
                                     }
-                                    let _ = fs::rename(&ent.path, &dest);
-                                    ex.reload();
                                 }
                             }
                         }
                         ExplorerPromptKind::Copy => {
                             if let Some(ent) = ex.current().cloned() {
                                 if ent.name != "../" {
-                                    let _ = copy_path_recursive(&ent.path, &dest);
-                                    ex.reload();
+                                    match copy_path_recursive(&ent.path, &dest) {
+                                        Ok(()) => {
+                                            ex.reload_and_select(dest_name.as_deref());
+                                            self.set_msg(format!("Copied to: {}", dest.display()));
+                                        }
+                                        Err(e) => self.set_msg(format!("Copy error: {}", e)),
+                                    }
                                 }
                             }
                         }
@@ -513,11 +804,34 @@ impl Editor {
             }
             Key::Char('j') | Key::Down => self.explorer.as_mut().unwrap().move_sel(1),
             Key::Char('k') | Key::Up => self.explorer.as_mut().unwrap().move_sel(-1),
+            Key::Char('g') | Key::Home => {
+                self.explorer.as_mut().unwrap().selected = 0;
+            }
+            Key::Char('G') | Key::End => {
+                let ex = self.explorer.as_mut().unwrap();
+                ex.selected = ex.entries.len().saturating_sub(1);
+            }
+            Key::Char('.') => {
+                let ex = self.explorer.as_mut().unwrap();
+                ex.show_hidden = !ex.show_hidden;
+                ex.reload();
+                let show = ex.show_hidden;
+                self.set_msg(format!("Hidden files: {}", if show { "shown" } else { "hidden" }));
+            }
+            Key::Char('/') => {
+                let ex = self.explorer.as_mut().unwrap();
+                ex.filtering = true;
+                ex.filter.clear();
+            }
+            Key::Char('R') => {
+                self.explorer.as_mut().unwrap().reload();
+                self.set_msg("Explorer refreshed");
+            }
             Key::Char('-') | Key::Backspace => self.explorer.as_mut().unwrap().up_dir(),
             Key::Char('a') | Key::Char('%') => {
                 self.explorer.as_mut().unwrap().prompt = Some(ExplorerPrompt {
                     kind: ExplorerPromptKind::CreateFile,
-                    label: "New file:".to_string(),
+                    label: "New file (end / for dir):".to_string(),
                     input: String::new(),
                 });
             }
@@ -567,12 +881,30 @@ impl Editor {
                     }
                 }
             }
+            Key::Char('o') | Key::Char('v') | Key::Char('t') => {
+                let ent = self.explorer.as_ref().unwrap().current().cloned();
+                if let Some(ent) = ent {
+                    if !ent.is_dir {
+                        self.explorer = None;
+                        self.mode = Mode::Normal;
+                        self.screen.invalidate_all();
+                        match key {
+                            Key::Char('o') => self.split_current(SplitDir::Horizontal),
+                            Key::Char('v') => self.split_current(SplitDir::Vertical),
+                            _ => self.new_tab(),
+                        }
+                        self.open_file_in_current_window(ent.path);
+                    }
+                }
+            }
             Key::Enter => {
                 let ent = self.explorer.as_ref().unwrap().current().cloned();
                 if let Some(ent) = ent {
                     if ent.is_dir {
                         let ex = self.explorer.as_mut().unwrap();
                         ex.dir = ent.path;
+                        ex.filter.clear();
+                        ex.filtering = false;
                         ex.selected = 0;
                         ex.reload();
                     } else {
@@ -631,6 +963,20 @@ impl Editor {
                     } else if kind == PickerKind::RefactorMenu {
                         if let Some(act) = it.action {
                             self.run_refactor(&act);
+                        }
+                    } else if kind == PickerKind::CodeActions {
+                        if let Some(idx_str) = it.action {
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                let actions = std::mem::take(&mut self.pending_code_actions);
+                                if let Some(act) = actions.into_iter().nth(idx) {
+                                    if !act.edits.is_empty() {
+                                        let (_, total) = self.apply_workspace_edits(act.edits);
+                                        self.set_msg(format!("Applied '{}' ({} edit(s))", act.title, total));
+                                    } else {
+                                        self.set_msg(format!("Code action '{}' has no text edits", act.title));
+                                    }
+                                }
+                            }
                         }
                     } else if let Some(p) = it.path {
                         self.open_file_in_current_window(p);
@@ -779,7 +1125,12 @@ impl Editor {
         match key {
             Key::Esc => {
                 self.comp_items.clear();
+                self.active_snippet = None;
                 self.mode = Mode::Normal;
+                if self.recording_edit && !self.replaying_dot {
+                    self.last_edit_keys = std::mem::take(&mut self.current_edit_keys);
+                }
+                self.recording_edit = false;
                 let c = self.active_cursor();
                 self.set_cursor(Cursor { row: c.row, col: c.col.saturating_sub(1) });
                 self.snapshot_current();
@@ -790,37 +1141,53 @@ impl Editor {
             Key::Tab => {
                 if !self.comp_items.is_empty() {
                     self.accept_completion();
+                } else if self.snippet_jump(true) {
+                    // jumped to next snippet stop
                 } else if !self.try_expand_snippet() {
                     let spaces = " ".repeat(self.options.tabstop);
                     self.insert_str(&spaces);
                 }
             }
+            Key::BackTab => {
+                let _ = self.snippet_jump(false);
+            }
             Key::Enter => {
                 self.comp_items.clear();
+                self.active_snippet = None;
                 self.insert_newline();
             }
             Key::Backspace => {
+                if self.clear_active_snippet_placeholder() {
+                    self.last_insert_at = Some(Instant::now());
+                    self.comp_triggered = false;
+                    return;
+                }
                 self.backspace_char();
                 self.last_insert_at = Some(Instant::now());
                 self.comp_triggered = false;
             }
             Key::Left => {
+                self.active_snippet = None;
                 let c = self.active_cursor();
                 self.set_cursor_insert(Cursor { row: c.row, col: c.col.saturating_sub(1) });
             }
             Key::Right => {
+                self.active_snippet = None;
                 let c = self.active_cursor();
                 self.set_cursor_insert(Cursor { row: c.row, col: c.col + 1 });
             }
             Key::Up => {
+                self.active_snippet = None;
                 let c = self.active_cursor();
                 self.set_cursor_insert(Cursor { row: c.row.saturating_sub(1), col: c.col });
             }
             Key::Down => {
+                self.active_snippet = None;
                 let c = self.active_cursor();
                 self.set_cursor_insert(Cursor { row: c.row + 1, col: c.col });
             }
             Key::Char(ch) => {
+                self.clear_active_snippet_placeholder();
                 self.insert_char_with_pairs(ch);
                 self.last_insert_at = Some(Instant::now());
                 self.comp_triggered = false;
@@ -976,7 +1343,14 @@ impl Editor {
             Key::Alt('k') => { execute_ex(self, "m .-2"); return; }
             Key::Ctrl('o') => { self.jump_back(); self.clear_pending(); return; }
             Key::Tab => { self.jump_forward(); self.clear_pending(); return; }
-            Key::Ctrl('r') => { self.redo(); return; }
+            Key::Ctrl('r') => {
+                let c = self.count_prefix.unwrap_or(1);
+                for _ in 0..c {
+                    self.redo();
+                }
+                self.count_prefix = None;
+                return;
+            }
             Key::Ctrl('d') => {
                 let half = (self.screen.height as usize / 2).max(1);
                 let c = self.active_cursor();
@@ -1039,11 +1413,24 @@ impl Editor {
         let count = self.count_prefix.unwrap_or(1);
 
         match key {
-            Key::Char(' ') => {
+            Key::Char(config::LEADER) => {
                 self.pending_keys = " ".to_string();
                 self.pending_since = Some(Instant::now());
             }
-            Key::Char(c @ ('g' | 'd' | 'c' | 'y' | 'z' | 'q' | '@' | 'm' | '\'' | 'f' | 'F' | 't' | 'T' | 'r' | '>' | '<')) => {
+            Key::Char('.') => {
+                if !self.last_edit_keys.is_empty() && !self.replaying_dot {
+                    let keys = self.last_edit_keys.clone();
+                    self.replaying_dot = true;
+                    for _ in 0..count {
+                        for k in &keys {
+                            self.handle_key(*k);
+                        }
+                    }
+                    self.replaying_dot = false;
+                }
+                self.count_prefix = None;
+            }
+            Key::Char(c @ ('g' | 'd' | 'c' | 'y' | 'z' | 'q' | '@' | 'm' | '\'' | 'f' | 'F' | 't' | 'T' | 'r' | '>' | '<' | '[' | ']')) => {
                 if c == 'q' && self.recording_reg.is_some() {
                     self.recording_reg = None;
                     self.count_prefix = None;
@@ -1108,6 +1495,10 @@ impl Editor {
                     self.count_prefix = None;
                     return;
                 }
+                if !self.replaying_dot {
+                    self.recording_edit = true;
+                    self.current_edit_keys = vec![Key::Char('i')];
+                }
                 self.snapshot_current();
                 self.mode = Mode::Insert;
                 self.count_prefix = None;
@@ -1118,6 +1509,10 @@ impl Editor {
                     self.count_prefix = None;
                     return;
                 }
+                if !self.replaying_dot {
+                    self.recording_edit = true;
+                    self.current_edit_keys = vec![Key::Char('a')];
+                }
                 self.snapshot_current();
                 let c = self.active_cursor();
                 let len = self.current_buffer().line_len(c.row);
@@ -1126,6 +1521,10 @@ impl Editor {
                 self.count_prefix = None;
             }
             Key::Char('I') => {
+                if !self.replaying_dot {
+                    self.recording_edit = true;
+                    self.current_edit_keys = vec![Key::Char('I')];
+                }
                 self.snapshot_current();
                 let c = self.active_cursor();
                 let first_nb = self.first_non_blank(c.row);
@@ -1134,6 +1533,10 @@ impl Editor {
                 self.count_prefix = None;
             }
             Key::Char('A') => {
+                if !self.replaying_dot {
+                    self.recording_edit = true;
+                    self.current_edit_keys = vec![Key::Char('A')];
+                }
                 self.snapshot_current();
                 let c = self.active_cursor();
                 let len = self.current_buffer().line_len(c.row);
@@ -1142,6 +1545,10 @@ impl Editor {
                 self.count_prefix = None;
             }
             Key::Char('o') => {
+                if !self.replaying_dot {
+                    self.recording_edit = true;
+                    self.current_edit_keys = vec![Key::Char('o')];
+                }
                 self.snapshot_current();
                 let c = self.active_cursor();
                 let indent = self.line_indent(c.row);
@@ -1153,6 +1560,10 @@ impl Editor {
                 self.count_prefix = None;
             }
             Key::Char('O') => {
+                if !self.replaying_dot {
+                    self.recording_edit = true;
+                    self.current_edit_keys = vec![Key::Char('O')];
+                }
                 self.snapshot_current();
                 let c = self.active_cursor();
                 let indent = self.line_indent(c.row);
@@ -1174,6 +1585,9 @@ impl Editor {
                 self.count_prefix = None;
             }
             Key::Char('x') => {
+                if !self.replaying_dot {
+                    self.last_edit_keys = vec![Key::Char('x')];
+                }
                 for _ in 0..count {
                     self.delete_char_under_cursor();
                 }
@@ -1181,11 +1595,18 @@ impl Editor {
                 self.count_prefix = None;
             }
             Key::Char('D') => {
+                if !self.replaying_dot {
+                    self.last_edit_keys = vec![Key::Char('D')];
+                }
                 self.delete_to_eol();
                 self.snapshot_current();
                 self.count_prefix = None;
             }
             Key::Char('C') => {
+                if !self.replaying_dot {
+                    self.recording_edit = true;
+                    self.current_edit_keys = vec![Key::Char('C')];
+                }
                 self.delete_to_eol();
                 let c = self.active_cursor();
                 let len = self.current_buffer().line_len(c.row);
@@ -1194,18 +1615,29 @@ impl Editor {
                 self.count_prefix = None;
             }
             Key::Char('p') => {
+                if !self.replaying_dot {
+                    self.last_edit_keys = vec![Key::Char('p')];
+                }
                 self.paste_after(true);
                 self.count_prefix = None;
             }
             Key::Char('P') => {
+                if !self.replaying_dot {
+                    self.last_edit_keys = vec![Key::Char('P')];
+                }
                 self.paste_after(false);
                 self.count_prefix = None;
             }
             Key::Char('u') => {
-                self.undo();
+                for _ in 0..count {
+                    self.undo();
+                }
                 self.count_prefix = None;
             }
             Key::Char('J') => {
+                if !self.replaying_dot {
+                    self.last_edit_keys = vec![Key::Char('J')];
+                }
                 // `mzJ`z`: join lines and keep cursor
                 let saved = self.active_cursor();
                 self.join_lines();
@@ -1243,7 +1675,10 @@ impl Editor {
         if seq.starts_with(' ') {
             match seq {
                 " c" => { self.search_active = false; return true; }
-                " u" => { self.show_undotree = !self.show_undotree; return true; }
+                " ca" => { self.request_code_action(); return true; }
+                " cd" => { self.show_line_diagnostics(); return true; }
+                " rn" => { self.start_lsp_rename(); return true; }
+                " u" => { self.toggle_undotree(); return true; }
                 " e" => {
                     self.push_jump();
                     let cur_file = self.current_buffer().path.clone();
@@ -1424,12 +1859,29 @@ impl Editor {
                 }
                 true
             }
+            "grn" => { self.start_lsp_rename(); true }
+            "gra" => { self.request_code_action(); true }
+            "gl" => { self.show_line_diagnostics(); true }
+            "]d" => { self.jump_diagnostic(true, false); true }
+            "[d" => { self.jump_diagnostic(false, false); true }
+            "]e" => { self.jump_diagnostic(true, true); true }
+            "[e" => { self.jump_diagnostic(false, true); true }
             "gf" => { self.push_jump(); self.follow_markdown_or_file(); true }
             "za" => { self.fold_current(); true }
             "zc" => { self.fold_close_current(); true }
             "zo" => { self.current_buffer_mut().folded_ranges.clear(); true }
-            "dd" => { self.delete_line(false); true }
+            "dd" => {
+                if !self.replaying_dot {
+                    self.last_edit_keys = vec![Key::Char('d'), Key::Char('d')];
+                }
+                self.delete_line(false);
+                true
+            }
             "cc" => {
+                if !self.replaying_dot {
+                    self.recording_edit = true;
+                    self.current_edit_keys = vec![Key::Char('c'), Key::Char('c')];
+                }
                 self.delete_line(false);
                 let c = self.active_cursor();
                 self.current_buffer_mut().lines.insert(c.row, String::new());
@@ -1437,8 +1889,20 @@ impl Editor {
                 true
             }
             "yy" => { self.yank_line(); true }
-            ">>" => { self.indent_line(self.active_cursor().row, true); true }
-            "<<" => { self.indent_line(self.active_cursor().row, false); true }
+            ">>" => {
+                if !self.replaying_dot {
+                    self.last_edit_keys = vec![Key::Char('>'), Key::Char('>')];
+                }
+                self.indent_line(self.active_cursor().row, true);
+                true
+            }
+            "<<" => {
+                if !self.replaying_dot {
+                    self.last_edit_keys = vec![Key::Char('<'), Key::Char('<')];
+                }
+                self.indent_line(self.active_cursor().row, false);
+                true
+            }
             _ if seq.starts_with('d') && seq.len() > 1 => self.apply_operator_seq('d', &seq[1..], false),
             _ if seq.starts_with('c') && seq.len() > 1 => self.apply_operator_seq('c', &seq[1..], false),
             _ if seq.starts_with('y') && seq.len() > 1 => self.apply_operator_seq('y', &seq[1..], false),
@@ -1534,7 +1998,6 @@ impl Editor {
         if start.row != end.row {
             return true;
         }
-        let cur = self.active_cursor();
         let line = &self.current_buffer().lines[start.row];
         let b1 = char_to_byte_idx(line, start.col);
         let b2 = char_to_byte_idx(line, end.col);
@@ -1703,6 +2166,7 @@ impl Editor {
     pub fn snapshot_current(&mut self) {
         let c = self.active_cursor();
         self.current_buffer_mut().snapshot(c);
+        self.notify_lsp_change();
     }
 
     pub fn undo(&mut self) {
@@ -1710,7 +2174,7 @@ impl Editor {
         if let Some((lines, cursor)) = res {
             let b = self.current_buffer_mut();
             b.lines = lines;
-            b.modified = true;
+            b.modified = b.undo.current != b.saved_node_id;
             b.version += 1;
             self.set_cursor(cursor);
             self.notify_lsp_change();
@@ -1724,12 +2188,39 @@ impl Editor {
         if let Some((lines, cursor)) = res {
             let b = self.current_buffer_mut();
             b.lines = lines;
-            b.modified = true;
+            b.modified = b.undo.current != b.saved_node_id;
             b.version += 1;
             self.set_cursor(cursor);
             self.notify_lsp_change();
         } else {
             self.set_msg("Already at newest change");
+        }
+    }
+
+    pub fn toggle_undotree(&mut self) {
+        if self.mode == Mode::UndoTree {
+            self.show_undotree = false;
+            self.mode = Mode::Normal;
+            self.screen.invalidate_all();
+        } else {
+            self.show_undotree = true;
+            self.mode = Mode::UndoTree;
+            let saved_id = self.current_buffer().saved_node_id;
+            let cur_id = self.current_buffer().undo.current;
+            let entries = self.current_buffer().undo.tree_entries(saved_id);
+            self.undotree_selected = entries.iter().position(|e| e.id == cur_id).unwrap_or(0);
+        }
+    }
+
+    pub fn checkout_undo_node(&mut self, id: usize) {
+        let res = self.current_buffer_mut().undo.checkout(id);
+        if let Some((lines, cursor)) = res {
+            let b = self.current_buffer_mut();
+            b.lines = lines;
+            b.modified = b.undo.current != b.saved_node_id;
+            b.version += 1;
+            self.set_cursor(cursor);
+            self.notify_lsp_change();
         }
     }
 
@@ -2047,6 +2538,8 @@ impl Editor {
             let b = self.current_buffer_mut();
             let bi = char_to_byte_idx(&b.lines[c2.row], c2.col);
             b.lines[c2.row].insert(bi, *close);
+            b.version += 1;
+            self.notify_lsp_change();
         }
     }
 
@@ -2058,6 +2551,7 @@ impl Editor {
         b.modified = true;
         b.version += 1;
         let added = s.chars().count();
+        self.adjust_snippet_stops(c.row, c.col, added as isize);
         self.set_cursor_insert(Cursor { row: c.row, col: c.col + added });
         self.notify_lsp_change();
     }
@@ -2100,6 +2594,8 @@ impl Editor {
             buf.lines[c.row].replace_range(b1..b2, "");
             buf.modified = true;
             buf.version += 1;
+            let removed = if is_pair { 2 } else { 1 };
+            self.adjust_snippet_stops(c.row, c.col - 1, -(removed as isize));
             self.set_cursor_insert(Cursor { row: c.row, col: c.col - 1 });
         } else if c.row > 0 {
             let buf = self.current_buffer_mut();
@@ -2533,6 +3029,7 @@ impl Editor {
     }
 
     fn jump_search(&mut self, forward: bool) {
+        let whole_word = self.search_query.starts_with("\\<") && self.search_query.ends_with("\\>");
         let q = self.search_query.trim_start_matches("\\<").trim_end_matches("\\>");
         if q.is_empty() { return; }
         let c = self.active_cursor();
@@ -2541,19 +3038,45 @@ impl Editor {
         let ic = self.options.ignorecase && !(self.options.smartcase && q.chars().any(|ch| ch.is_uppercase()));
         let needle = if ic { q.to_lowercase() } else { q.to_string() };
 
-        for step in 0..n {
-            let r = if forward { (c.row + step) % n } else { (c.row + n - step) % n };
+        for step in 0..=n {
+            let r = if forward { (c.row + step) % n } else { (c.row + n - (step % n)) % n };
             let hay = if ic { lines[r].to_lowercase() } else { lines[r].clone() };
-            let start_b = if step == 0 && forward {
-                char_to_byte_idx(&lines[r], c.col + 1)
+            if forward {
+                let mut start_b = if step == 0 {
+                    char_to_byte_idx(&lines[r], c.col + 1)
+                } else {
+                    0
+                };
+                while start_b <= hay.len() {
+                    if let Some(pos) = hay[start_b..].find(&needle) {
+                        let abs_b = start_b + pos;
+                        if !whole_word || is_word_boundary_match(&hay, abs_b, needle.len()) {
+                            let col = lines[r][..abs_b].chars().count();
+                            self.set_cursor(Cursor { row: r, col });
+                            return;
+                        }
+                        start_b = abs_b + needle.len().max(1);
+                    } else {
+                        break;
+                    }
+                }
             } else {
-                0
-            };
-            if start_b <= hay.len() {
-                if let Some(pos) = hay[start_b..].find(&needle) {
-                    let col = lines[r][..start_b + pos].chars().count();
-                    self.set_cursor(Cursor { row: r, col });
-                    return;
+                let mut end_b = if step == 0 {
+                    char_to_byte_idx(&lines[r], c.col)
+                } else {
+                    hay.len()
+                };
+                while end_b > 0 {
+                    if let Some(pos) = hay[..end_b].rfind(&needle) {
+                        if !whole_word || is_word_boundary_match(&hay, pos, needle.len()) {
+                            let col = lines[r][..pos].chars().count();
+                            self.set_cursor(Cursor { row: r, col });
+                            return;
+                        }
+                        end_b = pos;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -2598,6 +3121,7 @@ impl Editor {
                         label: w,
                         detail: None,
                         insert_text: None,
+                        is_snippet: false,
                     });
                 }
             }
@@ -2614,20 +3138,53 @@ impl Editor {
         let b = self.current_buffer_mut();
         let b1 = char_to_byte_idx(&b.lines[c.row], start_col);
         let b2 = char_to_byte_idx(&b.lines[c.row], c.col);
-        b.lines[c.row].replace_range(b1..b2, &text);
-        b.modified = true;
-        self.set_cursor_insert(Cursor { row: c.row, col: start_col + text.chars().count() });
+        b.lines[c.row].replace_range(b1..b2, "");
         self.comp_items.clear();
+
+        if item.is_snippet {
+            self.expand_snippet_at(c.row, start_col, &text);
+        } else {
+            let b = self.current_buffer_mut();
+            let bi = char_to_byte_idx(&b.lines[c.row], start_col);
+            b.lines[c.row].insert_str(bi, &text);
+            b.modified = true;
+            b.version += 1;
+            self.set_cursor_insert(Cursor { row: c.row, col: start_col + text.chars().count() });
+            self.notify_lsp_change();
+        }
     }
 
     fn try_expand_snippet(&mut self) -> bool {
         let prefix = self.current_word_prefix();
         let ft = self.current_buffer().filetype.clone();
         let expansion = match (ft.as_str(), prefix.as_str()) {
-            ("rust", "fn") => Some("fn name() {\n  \n}"),
-            ("lua", "fn") => Some("local function name()\n  \nend"),
-            ("python", "def") => Some("def name():\n  pass"),
-            ("go", "fn") => Some("func name() {\n  \n}"),
+            ("rust", "fn") => Some("fn ${1:name}(${2:args}) {\n  $0\n}"),
+            ("rust", "struct") => Some("struct ${1:Name} {\n  ${2:field}: ${3:Type},\n}"),
+            ("rust", "impl") => Some("impl ${1:Type} {\n  $0\n}"),
+            ("rust", "match") => Some("match ${1:expr} {\n  ${2:pat} => $0,\n}"),
+            ("rust", "for") => Some("for ${1:item} in ${2:iter} {\n  $0\n}"),
+            ("rust", "if") => Some("if ${1:cond} {\n  $0\n}"),
+            ("rust", "test") => Some("#[test]\nfn ${1:test_name}() {\n  $0\n}"),
+            ("lua", "fn") => Some("local function ${1:name}(${2:args})\n  $0\nend"),
+            ("lua", "if") => Some("if ${1:cond} then\n  $0\nend"),
+            ("lua", "for") => Some("for ${1:i} = ${2:1}, ${3:10} do\n  $0\nend"),
+            ("python", "def") => Some("def ${1:name}(${2:args}):\n  ${0:pass}"),
+            ("python", "class") => Some("class ${1:Name}:\n  def __init__(self${2:, args}):\n    $0"),
+            ("python", "if") => Some("if ${1:cond}:\n  $0"),
+            ("python", "for") => Some("for ${1:item} in ${2:iter}:\n  $0"),
+            ("python", "main") => Some("if __name__ == \"__main__\":\n  ${0:main()}"),
+            ("go", "fn") | ("go", "func") => Some("func ${1:name}(${2:args}) {\n  $0\n}"),
+            ("go", "if") => Some("if ${1:cond} {\n  $0\n}"),
+            ("go", "iferr") => Some("if err != nil {\n  return ${0:err}\n}"),
+            ("go", "for") => Some("for ${1:i} := 0; $1 < ${2:n}; $1++ {\n  $0\n}"),
+            ("c" | "cpp", "fn") => Some("${1:void} ${2:name}(${3:void}) {\n  $0\n}"),
+            ("c" | "cpp", "if") => Some("if (${1:cond}) {\n  $0\n}"),
+            ("c" | "cpp", "for") => Some("for (int ${1:i} = 0; $1 < ${2:n}; $1++) {\n  $0\n}"),
+            ("c" | "cpp", "main") => Some("int main(int argc, char **argv) {\n  $0\n  return 0;\n}"),
+            ("javascript" | "typescript", "fn") => Some("function ${1:name}(${2:args}) {\n  $0\n}"),
+            ("javascript" | "typescript", "if") => Some("if (${1:cond}) {\n  $0\n}"),
+            ("javascript" | "typescript", "for") => Some("for (const ${1:item} of ${2:iter}) {\n  $0\n}"),
+            ("markdown", "code") => Some("```${1:lang}\n$0\n```"),
             _ => None,
         };
         let Some(exp) = expansion else { return false };
@@ -2637,15 +3194,148 @@ impl Editor {
         let b1 = char_to_byte_idx(&b.lines[c.row], start_col);
         let b2 = char_to_byte_idx(&b.lines[c.row], c.col);
         b.lines[c.row].replace_range(b1..b2, "");
-        let lines: Vec<&str> = exp.lines().collect();
-        for (i, l) in lines.iter().enumerate() {
-            if i == 0 {
-                b.lines[c.row].insert_str(b1, l);
-            } else {
-                b.lines.insert(c.row + i, l.to_string());
+        self.expand_snippet_at(c.row, start_col, exp);
+        true
+    }
+
+    fn expand_snippet_at(&mut self, row: usize, col: usize, raw: &str) {
+        let base_indent = self.line_indent(row);
+        let (expanded_lines, mut stops) = parse_snippet(raw, row, col, &base_indent);
+
+        let b = self.current_buffer_mut();
+        let bi = char_to_byte_idx(&b.lines[row], col);
+        let tail = b.lines[row].split_off(bi);
+        if expanded_lines.len() == 1 {
+            b.lines[row].push_str(&expanded_lines[0]);
+            b.lines[row].push_str(&tail);
+        } else {
+            b.lines[row].push_str(&expanded_lines[0]);
+            for (i, l) in expanded_lines.iter().enumerate().skip(1) {
+                if i + 1 == expanded_lines.len() {
+                    b.lines.insert(row + i, format!("{}{}", l, tail));
+                } else {
+                    b.lines.insert(row + i, l.clone());
+                }
             }
         }
         b.modified = true;
+        b.version += 1;
+        self.notify_lsp_change();
+
+        // Sort stops: 1, 2, ... then 0 at the end
+        stops.sort_by_key(|s| if s.index == 0 { usize::MAX } else { s.index });
+        if stops.is_empty() {
+            let last_row = row + expanded_lines.len().saturating_sub(1);
+            let last_col = if expanded_lines.len() == 1 {
+                col + expanded_lines[0].chars().count()
+            } else {
+                expanded_lines.last().map(|l| l.chars().count()).unwrap_or(0)
+            };
+            self.set_cursor_insert(Cursor { row: last_row, col: last_col });
+            self.active_snippet = None;
+        } else {
+            let first = stops[0].clone();
+            let has_ph = first.start_col < first.end_col;
+            self.active_snippet = Some(SnippetSession {
+                stops,
+                current: 0,
+                placeholder_active: has_ph,
+            });
+            self.set_cursor_insert(Cursor {
+                row: first.row,
+                col: first.start_col,
+            });
+        }
+    }
+
+    fn adjust_snippet_stops(&mut self, row: usize, col: usize, delta: isize) {
+        let Some(snip) = &mut self.active_snippet else {
+            return;
+        };
+        for s in &mut snip.stops {
+            if s.row != row {
+                continue;
+            }
+            if s.start_col > col {
+                s.start_col = (s.start_col as isize + delta).max(0) as usize;
+                s.end_col = (s.end_col as isize + delta).max(0) as usize;
+            } else if col <= s.end_col {
+                s.end_col = (s.end_col as isize + delta).max(s.start_col as isize) as usize;
+            }
+        }
+    }
+
+    fn clear_active_snippet_placeholder(&mut self) -> bool {
+        let Some(snip) = &mut self.active_snippet else {
+            return false;
+        };
+        if !snip.placeholder_active {
+            return false;
+        }
+        snip.placeholder_active = false;
+        let stop = snip.stops[snip.current].clone();
+        let removed_len = stop.end_col.saturating_sub(stop.start_col);
+        if removed_len == 0 {
+            return false;
+        }
+        let b = self.current_buffer_mut();
+        if let Some(line) = b.lines.get_mut(stop.row) {
+            let b1 = char_to_byte_idx(line, stop.start_col);
+            let b2 = char_to_byte_idx(line, stop.end_col);
+            if b1 <= b2 && b2 <= line.len() {
+                line.replace_range(b1..b2, "");
+                b.modified = true;
+                b.version += 1;
+            }
+        }
+        if let Some(snip) = &mut self.active_snippet {
+            for s in &mut snip.stops {
+                if s.row == stop.row && s.start_col >= stop.end_col {
+                    s.start_col = s.start_col.saturating_sub(removed_len);
+                    s.end_col = s.end_col.saturating_sub(removed_len);
+                } else if s.row == stop.row && s.start_col == stop.start_col {
+                    s.end_col = s.start_col;
+                }
+            }
+        }
+        self.set_cursor_insert(Cursor {
+            row: stop.row,
+            col: stop.start_col,
+        });
+        self.notify_lsp_change();
+        true
+    }
+
+    fn snippet_jump(&mut self, forward: bool) -> bool {
+        let Some(snip) = &mut self.active_snippet else {
+            return false;
+        };
+        if snip.stops.is_empty() {
+            self.active_snippet = None;
+            return false;
+        }
+        if forward {
+            if snip.current + 1 >= snip.stops.len() {
+                self.active_snippet = None;
+                return false;
+            }
+            snip.current += 1;
+        } else if snip.current > 0 {
+            snip.current -= 1;
+        } else {
+            return true;
+        }
+        let stop = snip.stops[snip.current].clone();
+        let has_ph = stop.start_col < stop.end_col;
+        snip.placeholder_active = has_ph;
+        let at_end = snip.current + 1 == snip.stops.len() && stop.index == 0;
+        self.set_cursor_insert(Cursor {
+            row: stop.row,
+            col: stop.start_col,
+        });
+        if at_end && !has_ph {
+            self.active_snippet = None;
+        }
         true
     }
 
@@ -2667,10 +3357,12 @@ impl Editor {
                 continue;
             }
             let p = crate::lsp::uri_to_path(uri);
-            for d in diags {
+            let mut sorted = diags.clone();
+            sorted.sort_by_key(|d| (d.line, d.col, d.severity));
+            for d in sorted {
                 let sev = match d.severity { 1 => "E", 2 => "W", 3 => "I", _ => "H" };
                 items.push(PickerItem {
-                    display: format!("[{}] {}:{} {}", sev, p.display(), d.line + 1, d.message),
+                    display: format!("[{}] {}:{} [{}] {}", sev, p.display(), d.line + 1, d.source, d.message),
                     path: Some(p.clone()),
                     line: Some(d.line),
                     col: Some(d.col),
@@ -2680,6 +3372,174 @@ impl Editor {
             }
         }
         items
+    }
+
+    pub fn jump_diagnostic(&mut self, forward: bool, errors_only: bool) {
+        let Some(p) = &self.current_buffer().path else {
+            self.set_msg("No file path for diagnostics");
+            return;
+        };
+        let uri = crate::lsp::path_to_uri(p);
+        let Some(diags) = self.lsp.diagnostics.get(&uri) else {
+            self.set_msg("No diagnostics in buffer");
+            return;
+        };
+        let mut list: Vec<_> = diags
+            .iter()
+            .filter(|d| !errors_only || d.severity == 1)
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            self.set_msg(if errors_only { "No errors in buffer" } else { "No diagnostics in buffer" });
+            return;
+        }
+        list.sort_by_key(|d| (d.line, d.col));
+        let c = self.active_cursor();
+        let target = if forward {
+            list.iter()
+                .find(|d| (d.line, d.col) > (c.row, c.col))
+                .or_else(|| list.first())
+                .cloned()
+        } else {
+            list.iter()
+                .rev()
+                .find(|d| (d.line, d.col) < (c.row, c.col))
+                .or_else(|| list.last())
+                .cloned()
+        };
+        if let Some(d) = target {
+            self.push_jump();
+            self.set_cursor(Cursor { row: d.line, col: d.col });
+            let sev = match d.severity { 1 => "E", 2 => "W", 3 => "I", _ => "H" };
+            self.set_msg(format!("[{}] [{}] {}", sev, d.source, d.message));
+        }
+    }
+
+    pub fn show_line_diagnostics(&mut self) {
+        let Some(p) = &self.current_buffer().path else {
+            self.set_msg("No diagnostics on line");
+            return;
+        };
+        let uri = crate::lsp::path_to_uri(p);
+        let row = self.active_cursor().row;
+        let diags: Vec<_> = self
+            .lsp
+            .diagnostics
+            .get(&uri)
+            .map(|list| list.iter().filter(|d| d.line == row).cloned().collect())
+            .unwrap_or_default();
+        if diags.is_empty() {
+            self.set_msg("No diagnostics on current line");
+            return;
+        }
+        let mut lines = Vec::new();
+        for d in diags {
+            let sev = match d.severity {
+                1 => "Error",
+                2 => "Warn",
+                3 => "Info",
+                _ => "Hint",
+            };
+            lines.push(format!("[{}] ({}) col {}..{}", sev, d.source, d.col + 1, d.end_col + 1));
+            for ml in d.message.lines() {
+                lines.push(format!("  {}", ml));
+            }
+            lines.push(String::new());
+        }
+        self.popup_info = Some((format!("Diagnostics (line {})", row + 1), lines));
+    }
+
+    pub fn start_lsp_rename(&mut self) {
+        let word = self.word_under_cursor();
+        if word.is_empty() {
+            self.set_msg("No symbol under cursor");
+            return;
+        }
+        let ft = self.current_buffer().filetype.clone();
+        if self.lsp.active_names_for(&ft).is_empty() {
+            self.set_msg(format!("No active LSP server for '{}'", ft));
+            return;
+        }
+        self.rename_old = word.clone();
+        self.rename_input = word;
+        self.mode = Mode::RenamePrompt;
+    }
+
+    pub fn submit_lsp_rename(&mut self, new_name: &str) {
+        let c = self.active_cursor();
+        let (ft, path) = (self.current_buffer().filetype.clone(), self.current_buffer().path.clone());
+        let Some(p) = path else {
+            self.set_msg("Buffer has no file path");
+            return;
+        };
+        if self.lsp.request_rename(&ft, &p, c.row, c.col, new_name).is_none() {
+            self.set_msg(format!("No active LSP server for '{}'", ft));
+        } else {
+            self.set_msg(format!("Renaming to '{}'...", new_name));
+        }
+    }
+
+    pub fn request_code_action(&mut self) {
+        let c = self.active_cursor();
+        let (ft, path) = (self.current_buffer().filetype.clone(), self.current_buffer().path.clone());
+        let Some(p) = path else {
+            self.set_msg("Buffer has no file path");
+            return;
+        };
+        let uri = crate::lsp::path_to_uri(&p);
+        let diags = self.lsp.diagnostics.get(&uri).cloned().unwrap_or_default();
+        if self.lsp.request_code_action(&ft, &p, c.row, c.col, &diags).is_none() {
+            self.set_msg(format!("No active LSP server for '{}'", ft));
+        }
+    }
+
+    pub fn apply_workspace_edits(&mut self, edits: Vec<(PathBuf, Vec<TextEditItem>)>) -> (usize, usize) {
+        let mut files_touched = 0usize;
+        let mut edits_applied = 0usize;
+        let cur_bid = self.current_buffer().id;
+
+        for (path, mut file_edits) in edits {
+            // Sort edits in reverse order (bottom-right to top-left) so positions stay valid
+            file_edits.sort_by(|a, b| {
+                (b.start_line, b.start_col).cmp(&(a.start_line, a.start_col))
+            });
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let buf_idx = if let Some(idx) = self.buffers.iter().position(|b| b.path.as_ref() == Some(&canon) || b.path.as_ref() == Some(&path)) {
+                idx
+            } else if let Ok(nb) = Buffer::from_file(self.next_buf_id, canon.clone(), self.options.undofile) {
+                self.next_buf_id += 1;
+                self.buffers.push(nb);
+                self.buffers.len() - 1
+            } else {
+                continue;
+            };
+
+            let b = &mut self.buffers[buf_idx];
+            b.snapshot(Cursor::default());
+            for ed_item in &file_edits {
+                if apply_single_text_edit(&mut b.lines, ed_item) {
+                    edits_applied += 1;
+                }
+            }
+            if b.lines.is_empty() {
+                b.lines.push(String::new());
+            }
+            b.snapshot(Cursor::default());
+            b.modified = b.undo.current != b.saved_node_id;
+            b.version += 1;
+            let ft = b.filetype.clone();
+            let text = b.text();
+            if let Some(bp) = &b.path {
+                self.lsp.did_open(&ft, bp, &text);
+                self.lsp.did_change(&ft, bp, b.version, &text);
+            }
+            files_touched += 1;
+        }
+        // Re-clamp cursor in current buffer
+        let c = self.active_cursor();
+        let _ = cur_bid;
+        self.set_cursor(c);
+        (files_touched, edits_applied)
     }
 
     pub fn fold_current(&mut self) {
@@ -2854,4 +3714,135 @@ fn copy_path_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io:
         fs::copy(src, dst)?;
     }
     Ok(())
+}
+
+fn is_word_boundary_match(hay: &str, start_byte: usize, len_bytes: usize) -> bool {
+    let before_ok = hay[..start_byte]
+        .chars()
+        .next_back()
+        .map(|c| !is_word_char(c))
+        .unwrap_or(true);
+    let after_ok = hay[start_byte + len_bytes..]
+        .chars()
+        .next()
+        .map(|c| !is_word_char(c))
+        .unwrap_or(true);
+    before_ok && after_ok
+}
+
+fn apply_single_text_edit(lines: &mut Vec<String>, edit: &TextEditItem) -> bool {
+    if edit.start_line >= lines.len() {
+        while lines.len() <= edit.start_line {
+            lines.push(String::new());
+        }
+    }
+    let end_line = edit.end_line.min(lines.len().saturating_sub(1));
+    let b1 = char_to_byte_idx(&lines[edit.start_line], edit.start_col);
+    let b2 = char_to_byte_idx(&lines[end_line], edit.end_col);
+
+    let prefix = lines[edit.start_line][..b1].to_string();
+    let suffix = lines[end_line][b2..].to_string();
+    let combined = format!("{}{}{}", prefix, edit.new_text, suffix);
+    let new_lines: Vec<String> = combined.split('\n').map(|s| s.to_string()).collect();
+
+    lines.splice(edit.start_line..=end_line, new_lines);
+    true
+}
+
+fn parse_snippet(
+    raw: &str,
+    base_row: usize,
+    base_col: usize,
+    base_indent: &str,
+) -> (Vec<String>, Vec<SnippetStop>) {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut lines = vec![String::new()];
+    let mut stops = Vec::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            lines.last_mut().unwrap().push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '\n' {
+            lines.push(base_indent.to_string());
+            i += 1;
+            continue;
+        }
+        if chars[i] == '$' && i + 1 < chars.len() {
+            if chars[i + 1] == '{' {
+                // ${N:placeholder} or ${N}
+                let mut j = i + 2;
+                let mut num_str = String::new();
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    num_str.push(chars[j]);
+                    j += 1;
+                }
+                if !num_str.is_empty() && j < chars.len() && (chars[j] == ':' || chars[j] == '}') {
+                    let idx: usize = num_str.parse().unwrap_or(0);
+                    let mut ph = String::new();
+                    if chars[j] == ':' {
+                        j += 1;
+                        let mut depth = 1;
+                        while j < chars.len() && depth > 0 {
+                            if chars[j] == '{' {
+                                depth += 1;
+                            } else if chars[j] == '}' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            ph.push(chars[j]);
+                            j += 1;
+                        }
+                    }
+                    let cur_row = base_row + lines.len() - 1;
+                    let cur_col = if lines.len() == 1 {
+                        base_col + lines[0].chars().count()
+                    } else {
+                        lines.last().unwrap().chars().count()
+                    };
+                    let ph_len = ph.chars().count();
+                    lines.last_mut().unwrap().push_str(&ph);
+                    stops.push(SnippetStop {
+                        index: idx,
+                        row: cur_row,
+                        start_col: cur_col,
+                        end_col: cur_col + ph_len,
+                    });
+                    i = (j + 1).min(chars.len());
+                    continue;
+                }
+            } else if chars[i + 1].is_ascii_digit() {
+                let mut j = i + 1;
+                let mut num_str = String::new();
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    num_str.push(chars[j]);
+                    j += 1;
+                }
+                let idx: usize = num_str.parse().unwrap_or(0);
+                let cur_row = base_row + lines.len() - 1;
+                let cur_col = if lines.len() == 1 {
+                    base_col + lines[0].chars().count()
+                } else {
+                    lines.last().unwrap().chars().count()
+                };
+                stops.push(SnippetStop {
+                    index: idx,
+                    row: cur_row,
+                    start_col: cur_col,
+                    end_col: cur_col,
+                });
+                i = j;
+                continue;
+            }
+        }
+        lines.last_mut().unwrap().push(chars[i]);
+        i += 1;
+    }
+
+    (lines, stops)
 }

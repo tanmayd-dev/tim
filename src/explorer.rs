@@ -34,6 +34,9 @@ pub struct ExplorerState {
     pub entries: Vec<ExplorerEntry>,
     pub selected: usize,
     pub prompt: Option<ExplorerPrompt>,
+    pub show_hidden: bool,
+    pub filter: String,
+    pub filtering: bool,
 }
 
 impl ExplorerState {
@@ -44,12 +47,19 @@ impl ExplorerState {
             entries: Vec::new(),
             selected: 0,
             prompt: None,
+            show_hidden: true,
+            filter: String::new(),
+            filtering: false,
         };
         s.reload();
         s
     }
 
     pub fn reload(&mut self) {
+        self.reload_and_select(None);
+    }
+
+    pub fn reload_and_select(&mut self, select_name: Option<&str>) {
         self.entries.clear();
         if let Some(parent) = self.dir.parent() {
             self.entries.push(ExplorerEntry {
@@ -60,10 +70,17 @@ impl ExplorerState {
         }
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let filter_lc = self.filter.to_lowercase();
         if let Ok(rd) = fs::read_dir(&self.dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 let name = ent.file_name().to_string_lossy().to_string();
+                if !self.show_hidden && name.starts_with('.') {
+                    continue;
+                }
+                if !filter_lc.is_empty() && !name.to_lowercase().contains(&filter_lc) {
+                    continue;
+                }
                 let is_dir = p.is_dir();
                 let item = ExplorerEntry {
                     name: if is_dir { format!("{}/", name) } else { name },
@@ -81,6 +98,18 @@ impl ExplorerState {
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         self.entries.extend(dirs);
         self.entries.extend(files);
+
+        if let Some(target) = select_name {
+            let target_dir = format!("{}/", target.trim_end_matches('/'));
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| e.name == target || e.name == target_dir)
+            {
+                self.selected = pos;
+                return;
+            }
+        }
         if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
         }
@@ -107,10 +136,16 @@ impl ExplorerState {
     }
 
     pub fn up_dir(&mut self) {
+        let cur_name = self
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
         if let Some(parent) = self.dir.parent() {
             self.dir = parent.to_path_buf();
+            self.filter.clear();
+            self.filtering = false;
             self.selected = 0;
-            self.reload();
+            self.reload_and_select(cur_name.as_deref());
         }
     }
 }

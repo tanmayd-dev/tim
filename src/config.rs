@@ -7,6 +7,7 @@
 pub const LEADER: char = ' ';
 
 /// Default editor options (mirrors `lua/config/options.lua`).
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Options {
     pub termguicolors: bool,
@@ -131,7 +132,10 @@ pub const WHICH_KEY_GROUPS: &[(&str, &str)] = &[
 /// Compiled-in keybinding descriptions for which-key & help.
 pub const WHICH_KEY_ITEMS: &[(&str, &str)] = &[
     ("<leader>c", "Clear search highlights"),
+    ("<leader>ca", "LSP Code Action"),
+    ("<leader>cd", "Line Diagnostics"),
     ("<leader>cf", "Format buffer"),
+    ("<leader>rn", "LSP Rename symbol"),
     ("<leader>d", "Delete without yanking"),
     ("<leader>p", "Paste without yanking"),
     ("<leader>bn", "Next buffer"),

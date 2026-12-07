@@ -295,7 +295,7 @@ impl Terminal {
         }
 
         unsafe {
-            libc::signal(libc::SIGWINCH, handle_sigwinch as libc::sighandler_t);
+            libc::signal(libc::SIGWINCH, handle_sigwinch as *const () as libc::sighandler_t);
         }
 
         let mut out = io::stdout();
