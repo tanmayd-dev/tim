@@ -87,6 +87,7 @@ pub struct Screen {
     pub cursor_y: u16,
     pub cursor_visible: bool,
     pub cursor_bar: bool,
+    flushed_cursor: Option<(u16, u16, bool, bool)>,
 }
 
 impl Screen {
@@ -101,6 +102,7 @@ impl Screen {
             cursor_y: 0,
             cursor_visible: true,
             cursor_bar: false,
+            flushed_cursor: None,
         }
     }
 
@@ -110,10 +112,12 @@ impl Screen {
         let len = width as usize * height as usize;
         self.front = vec![Cell { ch: '\0', ..Default::default() }; len];
         self.back = vec![Cell::default(); len];
+        self.flushed_cursor = None;
     }
 
     pub fn invalidate_all(&mut self) {
         self.front.fill(Cell { ch: '\0', ..Default::default() });
+        self.flushed_cursor = None;
     }
 
     pub fn clear(&mut self, style: Style) {
@@ -169,8 +173,7 @@ impl Screen {
 
     pub fn flush(&mut self, out: &mut impl Write, termguicolors: bool) -> io::Result<()> {
         use std::fmt::Write as _;
-        let mut buf = String::with_capacity(8192);
-        buf.push_str("\x1b[?25l");
+        let mut cell_buf = String::with_capacity(8192);
 
         let mut last_fg: Option<Rgb> = None;
         let mut last_bg: Option<Rgb> = None;
@@ -194,7 +197,7 @@ impl Screen {
                     None => true,
                 };
                 if need_move {
-                    let _ = write!(buf, "\x1b[{};{}H", y + 1, x + 1);
+                    let _ = write!(cell_buf, "\x1b[{};{}H", y + 1, x + 1);
                 }
 
                 if !reset_done
@@ -204,28 +207,28 @@ impl Screen {
                     || cell.fg != last_fg
                     || cell.bg != last_bg
                 {
-                    buf.push_str("\x1b[0m");
+                    cell_buf.push_str("\x1b[0m");
                     if cell.bold {
-                        buf.push_str("\x1b[1m");
+                        cell_buf.push_str("\x1b[1m");
                     }
                     if cell.italic {
-                        buf.push_str("\x1b[3m");
+                        cell_buf.push_str("\x1b[3m");
                     }
                     if cell.reverse {
-                        buf.push_str("\x1b[7m");
+                        cell_buf.push_str("\x1b[7m");
                     }
                     if let Some(fg) = cell.fg {
                         if termguicolors {
-                            let _ = write!(buf, "\x1b[38;2;{};{};{}m", fg.0, fg.1, fg.2);
+                            let _ = write!(cell_buf, "\x1b[38;2;{};{};{}m", fg.0, fg.1, fg.2);
                         } else {
-                            let _ = write!(buf, "\x1b[38;5;{}m", rgb_to_256(fg));
+                            let _ = write!(cell_buf, "\x1b[38;5;{}m", rgb_to_256(fg));
                         }
                     }
                     if let Some(bg) = cell.bg {
                         if termguicolors {
-                            let _ = write!(buf, "\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2);
+                            let _ = write!(cell_buf, "\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2);
                         } else {
-                            let _ = write!(buf, "\x1b[48;5;{}m", rgb_to_256(bg));
+                            let _ = write!(cell_buf, "\x1b[48;5;{}m", rgb_to_256(bg));
                         }
                     }
                     last_fg = cell.fg;
@@ -236,9 +239,23 @@ impl Screen {
                     reset_done = true;
                 }
 
-                buf.push(cell.ch);
+                cell_buf.push(cell.ch);
                 last_pos = Some((x, y));
             }
+        }
+
+        let cx = self.cursor_x.min(self.width.saturating_sub(1));
+        let cy = self.cursor_y.min(self.height.saturating_sub(1));
+        let cur_state = (cx, cy, self.cursor_visible, self.cursor_bar);
+
+        if cell_buf.is_empty() && self.flushed_cursor == Some(cur_state) {
+            return Ok(());
+        }
+
+        let mut buf = String::with_capacity(cell_buf.len() + 64);
+        if !cell_buf.is_empty() {
+            buf.push_str("\x1b[?25l");
+            buf.push_str(&cell_buf);
         }
 
         if self.cursor_bar {
@@ -247,15 +264,13 @@ impl Screen {
             buf.push_str("\x1b[2 q");
         }
 
-        let _ = write!(
-            buf,
-            "\x1b[{};{}H",
-            self.cursor_y.min(self.height.saturating_sub(1)) + 1,
-            self.cursor_x.min(self.width.saturating_sub(1)) + 1
-        );
+        let _ = write!(buf, "\x1b[{};{}H", cy + 1, cx + 1);
         if self.cursor_visible {
             buf.push_str("\x1b[?25h");
+        } else if cell_buf.is_empty() {
+            buf.push_str("\x1b[?25l");
         }
+        self.flushed_cursor = Some(cur_state);
         out.write_all(buf.as_bytes())?;
         out.flush()
     }
@@ -574,4 +589,26 @@ fn decode_utf8(bytes: &[u8]) -> Option<(char, usize)> {
     let s = std::str::from_utf8(&bytes[..len]).ok()?;
     let ch = s.chars().next()?;
     Some((ch, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_screen_flush_skips_noop_writes() {
+        let mut screen = Screen::new(10, 4);
+        screen.clear(Style::new(None, None));
+        let mut out = Vec::new();
+        screen.flush(&mut out, true).unwrap();
+        assert!(!out.is_empty(), "initial flush should write screen contents");
+
+        out.clear();
+        screen.flush(&mut out, true).unwrap();
+        assert!(out.is_empty(), "second flush with no changes should write 0 bytes");
+
+        screen.cursor_x = 3;
+        screen.flush(&mut out, true).unwrap();
+        assert!(!out.is_empty(), "cursor move should flush cursor position");
+    }
 }

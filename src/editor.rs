@@ -278,14 +278,47 @@ impl Editor {
         }
     }
 
-    pub fn tick(&mut self) {
+    /// Compute how long the main loop can block waiting for input before the next timer/poll.
+    pub fn next_poll_timeout(&self) -> Duration {
+        let mut timeout = Duration::from_millis(500);
         let now = Instant::now();
+
+        if let Some(until) = self.yank_until {
+            timeout = timeout.min(until.saturating_duration_since(now));
+        }
+        if !self.pending_keys.is_empty() && !self.show_which_key {
+            if let Some(since) = self.pending_since {
+                let deadline = since + Duration::from_millis(self.options.which_key_delay_ms);
+                timeout = timeout.min(deadline.saturating_duration_since(now));
+            }
+        }
+        if self.mode == Mode::Insert && self.options.autocomplete && !self.comp_triggered {
+            if let Some(t) = self.last_insert_at {
+                let deadline = t + Duration::from_millis(self.options.autocompletedelay_ms);
+                timeout = timeout.min(deadline.saturating_duration_since(now));
+            }
+        }
+
+        if self.terminals.values().any(|p| !p.exited) || self.lsp.has_pending() {
+            timeout = timeout.min(Duration::from_millis(40));
+        } else if self.lsp.has_clients() {
+            timeout = timeout.min(Duration::from_millis(100));
+        }
+
+        timeout.max(Duration::from_millis(1))
+    }
+
+    /// Advance timers and poll background PTY/LSP sources. Returns `true` if UI state changed.
+    pub fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
 
         // Yank highlight timeout
         if let Some(until) = self.yank_until {
             if now >= until {
                 self.yank_highlight = None;
                 self.yank_until = None;
+                changed = true;
             }
         }
 
@@ -294,6 +327,7 @@ impl Editor {
             if let Some(since) = self.pending_since {
                 if now.duration_since(since) >= Duration::from_millis(self.options.which_key_delay_ms) {
                     self.show_which_key = true;
+                    changed = true;
                 }
             }
         }
@@ -304,6 +338,7 @@ impl Editor {
                 if now.duration_since(t) >= Duration::from_millis(self.options.autocompletedelay_ms) {
                     self.comp_triggered = true;
                     self.trigger_completion(false);
+                    changed = true;
                 }
             }
         }
@@ -316,16 +351,22 @@ impl Editor {
                 self.set_cursor(c);
                 self.notify_lsp_change();
                 self.set_msg("File reloaded from disk");
+                changed = true;
             }
         }
 
         // Poll PTY terminals
         for pty in self.terminals.values_mut() {
-            pty.poll_output();
+            if pty.poll_output() {
+                changed = true;
+            }
         }
 
         // Poll LSP events
         let events = self.lsp.poll();
+        if !events.is_empty() {
+            changed = true;
+        }
         for ev in events {
             match ev {
                 LspEvent::Completion { items, .. } => {
@@ -424,6 +465,7 @@ impl Editor {
                 _ => {}
             }
         }
+        changed
     }
 
     pub fn handle_event(&mut self, ev: Event) {

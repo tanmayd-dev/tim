@@ -18,7 +18,6 @@ mod window;
 
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use commands::execute_ex;
 use editor::Editor;
@@ -123,14 +122,22 @@ fn main() -> io::Result<()> {
     }
     let mut stdout = io::stdout();
 
+    let mut needs_redraw = true;
     while !ed.should_quit {
-        ui::render(&mut ed);
-        ed.screen.flush(&mut stdout, ed.options.termguicolors)?;
-
-        if let Some(ev) = term.poll_event(Duration::from_millis(40))? {
-            ed.handle_event(ev);
+        if needs_redraw {
+            ui::render(&mut ed);
+            ed.screen.flush(&mut stdout, ed.options.termguicolors)?;
+            needs_redraw = false;
         }
-        ed.tick();
+
+        let timeout = ed.next_poll_timeout();
+        if let Some(ev) = term.poll_event(timeout)? {
+            ed.handle_event(ev);
+            needs_redraw = true;
+        }
+        if ed.tick() {
+            needs_redraw = true;
+        }
     }
 
     Ok(())

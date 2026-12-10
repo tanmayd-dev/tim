@@ -522,6 +522,14 @@ impl LspManager {
     pub fn take_pending(&mut self, id: i64) -> Option<(&'static str, String)> {
         self.pending.remove(&id)
     }
+
+    pub fn has_clients(&self) -> bool {
+        !self.clients.is_empty()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
 }
 
 impl Drop for LspManager {
