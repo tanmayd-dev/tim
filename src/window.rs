@@ -28,7 +28,9 @@ impl Window {
         if height == 0 || width == 0 {
             return;
         }
-        let eff_off = scrolloff.min(height / 2);
+        // Cap effective scrolloff so top + bottom margins leave at least 1 row
+        // (even heights would otherwise oscillate between two scroll_row values).
+        let eff_off = scrolloff.min(height.saturating_sub(1) / 2);
         if line_count <= height {
             self.scroll_row = 0;
         } else {
@@ -211,4 +213,27 @@ impl LayoutNode {
 pub struct TabPage {
     pub layout: LayoutNode,
     pub active_window: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_update_scroll_idempotent_with_large_scrolloff() {
+        for height in [1, 2, 3, 55, 56] {
+            let line_count = 120;
+            for row in 0..line_count {
+                let mut win = Window::new(1, 1);
+                win.cursor = Cursor { row, col: 0 };
+                win.update_scroll(height, 80, 999, line_count, false);
+                let first_scroll = win.scroll_row;
+                win.update_scroll(height, 80, 999, line_count, false);
+                assert_eq!(
+                    win.scroll_row, first_scroll,
+                    "scroll_row oscillated for height={height}, row={row}"
+                );
+            }
+        }
+    }
 }
